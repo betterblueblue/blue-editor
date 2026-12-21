@@ -24,6 +24,7 @@ mdHtmlParser.normalizeLink = url => {
 interface RenderEnv {
   rawHtmlBlocks: string[];
   mathToNodes: boolean;
+  forEditor: boolean;
 }
 
 function escapeAttr(s: string): string {
@@ -65,9 +66,11 @@ mdHtmlParser.renderer.rules.html_block = (tokens, idx, _options, env) => {
   return rawBlockMarker(raw);
 };
 
+const BR_TAG = /^<br\s*\/?>$/i;
+
 mdHtmlParser.renderer.rules.html_inline = (tokens, idx) => {
   const raw = tokens[idx].content || '';
-  if (/^<br\s*\/?>$/i.test(raw.trim())) return '<br>';
+  if (BR_TAG.test(raw.trim())) return '<br>';
   return mdHtmlParser.utils.escapeHtml(raw);
 };
 
@@ -151,6 +154,15 @@ mdHtmlParser.renderer.rules.image = (tokens, i, options, env, renderer) => {
 
 mdHtmlParser.renderer.rules.split_marker = (tokens, i) => `<!--${tokens[i].content}-->`;
 
+// TipTap drops text nodes that hold only a line break when it loads HTML, so a soft
+// break between two inline elements is written as a space. A soft break before a hard
+// break stays as it is, so no trailing space is added.
+mdHtmlParser.renderer.rules.softbreak = (tokens, i, _options, env) => {
+  const next = tokens[i + 1];
+  const beforeBreak = next?.type === 'hardbreak' || (next?.type === 'html_inline' && BR_TAG.test(next.content.trim()));
+  return (env as RenderEnv | undefined)?.forEditor && !beforeBreak ? ' ' : '\n';
+};
+
 function restoreCodeSlots(text: string, codeSlots: string[]): string {
   return text.replace(/@@BLUE_CODE_(\d+)@@/g, (_m, idx) => codeSlots[Number(idx)] ?? '');
 }
@@ -167,7 +179,7 @@ function backtickFence(text: string, minLen: number): string {
  * Markdown 公共渲染管线：提取 raw HTML 块，再用带 html:true 的 markdown-it 解析
  * 数学公式是否转成自定义节点由 mathToNodes 控制，纯净预览保持一致的历史行为
  */
-function renderMarkdownCore(markdown: string, mathToNodes: boolean, track = false): string {
+function renderMarkdownCore(markdown: string, mathToNodes: boolean, track = false, forEditor = false): string {
   let pre = markdown.replace(/\r\n/g, '\n');
   // 每次替换只扫描一次原串。临时空行归到块首，块后的换行接回原文末行。
   let lines = track ? pre.split('\n').map((_, i) => i) : [];
@@ -223,7 +235,7 @@ function renderMarkdownCore(markdown: string, mathToNodes: boolean, track = fals
 
   // 3. 还原受保护的代码，交给 markdown-it 解析。
   replace(/@@BLUE_CODE_(\d+)@@/g, (_m, idx) => codeSlots[Number(idx)] ?? '', true);
-  const env: RenderEnv = { rawHtmlBlocks, mathToNodes };
+  const env: RenderEnv = { rawHtmlBlocks, mathToNodes, forEditor };
   let html: string;
   if (track) {
     const tokens = mdHtmlParser.parse(pre, env);
@@ -254,7 +266,7 @@ function renderMarkdownCore(markdown: string, mathToNodes: boolean, track = fals
  * 支持：GFM 表格、任务列表、行内/块级数学公式、Callout 提示框、语言代码块、安全 raw HTML 块
  */
 export function markdownToEditorHtml(markdown: string): string {
-  const html = renderMarkdownCore(markdown, true);
+  const html = renderMarkdownCore(markdown, true, false, true);
 
   // DOM 后处理：识别任务列表与 GitHub/Obsidian 风格 Callout
   const tpl = document.createElement('template');

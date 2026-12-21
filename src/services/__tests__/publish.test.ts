@@ -208,6 +208,10 @@ describe('exportDocxBytes', () => {
     ]);
   });
 
+  it('keeps a space between bold text on adjacent lines in Word export', async () => {
+    expect(await wordParagraphs('**Name**\n**Age**')).toEqual([{ text: 'Name Age', bold: true }]);
+  });
+
   it('两种原始 HTML 属性都保留可读文字和换行，过滤危险子树', async () => {
     const paragraphs = await wordParagraphs({ type: 'doc', content: [
       { type: 'rawHtmlBlock', attrs: { rawHtml: '<details><summary>未展开</summary>甲 <b>乙</b><p>丙<br>丁</p>戊\n\n己</details>' } },

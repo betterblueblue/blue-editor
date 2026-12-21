@@ -176,6 +176,20 @@ it('R4 正常行内公式、块公式和引用公式重载后保持原样', () =
   expect(doc.child(3).firstChild!.type.name).toBe('mathBlock');
 });
 
+it('keeps a space between bold, links, inline code and math on adjacent lines', () => {
+  const doc = roundTrip(
+    '**Name**\n**Age**\n\n[Home](a.md)\n[Docs](b.md)\n\n`a`\n`b`\n\n$x$\n$y$',
+    '**Name** **Age**\n\n[Home](a.md) [Docs](b.md)\n\n`a` `b`\n\n$x$ $y$',
+  ).state.doc;
+  expect(doc.child(1).textContent).toBe('Name Age');
+  expect(doc.child(2).textContent).toBe('Home Docs');
+  const hrefs: string[] = [];
+  doc.child(2).forEach(node => node.marks.forEach(mark => { if (mark.type.name === 'link') hrefs.push(mark.attrs.href); }));
+  expect(hrefs).toEqual(['a.md', 'b.md']);
+  expect(doc.child(3).childCount).toBe(3);
+  expect(doc.child(4).childCount).toBe(3);
+});
+
 function press(el: Element) {
   el.dispatchEvent(new MouseEvent('mousedown', { bubbles: true, cancelable: true }));
 }

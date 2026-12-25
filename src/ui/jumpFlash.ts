@@ -8,21 +8,31 @@ export const JUMP_FLASH_HOLD = 800;
 export const JUMP_FLASH_FADE = 400;
 // 跳转自身的滚动（scrollIntoView / scrollTop 校正）不应打断高亮
 const SCROLL_GRACE = 150;
+// 用户主动滚动页面的按键：与触发跳转本身的回车等按键区分开
+const SCROLL_KEYS = new Set(['PageUp', 'PageDown', 'Home', 'End', 'ArrowUp', 'ArrowDown', 'ArrowLeft', 'ArrowRight', ' ', 'Spacebar']);
 
 type Stop = () => void;
 
-/** 滚动（宽限期后）/编辑时的统一打断监听；每次高亮开始时调用 start 刷新宽限起点 */
+/** 滚动（宽限期后）/主动滚动/编辑时的统一打断监听；每次高亮开始时调用 start 刷新宽限起点 */
 export function createFlashInterruptions(stop: Stop): { start(): void; dispose(): void } {
   let startedAt = -Infinity;
   let disposed = false;
   const onScroll = () => {
     if (!disposed && performance.now() - startedAt >= SCROLL_GRACE) stop();
   };
-  const onInput = () => {
+  // 用户主动滚轮、触摸、点击或按滚动键不受宽限期限制，跳转后立刻操作也马上清除
+  const onUserAction = () => {
     if (!disposed) stop();
   };
+  const onKeyDown = (event: KeyboardEvent) => {
+    if (!disposed && !event.isComposing && SCROLL_KEYS.has(event.key)) stop();
+  };
   window.addEventListener('scroll', onScroll, { capture: true, passive: true });
-  document.addEventListener('input', onInput, { capture: true });
+  window.addEventListener('wheel', onUserAction, { capture: true, passive: true });
+  window.addEventListener('touchmove', onUserAction, { capture: true, passive: true });
+  window.addEventListener('pointerdown', onUserAction, { capture: true, passive: true });
+  window.addEventListener('keydown', onKeyDown, { capture: true, passive: true });
+  document.addEventListener('input', onUserAction, { capture: true });
   return {
     start() {
       if (!disposed) startedAt = performance.now();
@@ -30,7 +40,11 @@ export function createFlashInterruptions(stop: Stop): { start(): void; dispose()
     dispose() {
       disposed = true;
       window.removeEventListener('scroll', onScroll, true);
-      document.removeEventListener('input', onInput, true);
+      window.removeEventListener('wheel', onUserAction, true);
+      window.removeEventListener('touchmove', onUserAction, true);
+      window.removeEventListener('pointerdown', onUserAction, true);
+      window.removeEventListener('keydown', onKeyDown, true);
+      document.removeEventListener('input', onUserAction, true);
     },
   };
 }
@@ -83,44 +97,34 @@ export function flashJumpTargets(targets: (Element | null | undefined | FlashEnt
 }
 
 /** 源码模式：按跳转位置所在行垫一条背景色带（不选中文字），行不在可视区就跳过 */
-export function flashSourceLine(src: HTMLTextAreaElement, pos: number): Element | null {
+export function flashSourceLine(src: HTMLTextAreaElement, pos: number): HTMLElement | null {
   if (!src.clientHeight || src.hidden) return null;
   const rect = src.getBoundingClientRect();
   const css = getComputedStyle(src);
-  const paddingLeft = parseFloat(css.paddingLeft);
-  // WebKit 系（WKWebView / Safari）的 textarea 几何测量相对可见行整体高一行：
-  // 插入符矩形在行首给出的是上一行的行位（第 0 行则在文本框上方、量不到有效矩形），
-  // 镜像行位漏算 WebKit 内层编辑器的折行。两者都按一行行高向下校正；
-  // 第 0 行上方无折行、镜像直接精确；Chromium / Firefox 无此偏移，不校正
-  const webkitRowOffset = /AppleWebKit/.test(navigator.userAgent) && !/Chrom(e|ium)|Edg\//.test(navigator.userAgent);
+  const paddingLeft = parseFloat(css.paddingLeft) || 0;
+  const paddingRight = parseFloat(css.paddingRight) || 0;
+  const borderTop = parseFloat(css.borderTopWidth) || 0;
+  const borderLeft = parseFloat(css.borderLeftWidth) || 0;
   const mirror = sourceMirror(src);
   const line = src.value.slice(0, pos).split('\n').length - 1;
-  const mirrorTop = rect.top + mirror.line(line) - src.scrollTop;
-  const mirrorHeight = mirror.line(line + 1) - mirror.line(line);
-  const makeBand = (top: number, height: number, compensate: boolean): Element | null => {
-    const adjusted = compensate ? top + height : top;
-    const visible = adjusted - rect.top;
-    if (visible + height <= 0 || visible >= src.clientHeight) return null;
-    const band = document.createElement('div');
-    band.className = 'jump-flash jump-flash-band';
-    band.style.top = `${adjusted}px`;
-    band.style.left = `${rect.left + paddingLeft}px`;
-    band.style.width = `${src.clientWidth - paddingLeft - parseFloat(css.paddingRight)}px`;
-    band.style.height = `${height}px`;
-    document.body.append(band);
-    return band;
-  };
-  if (webkitRowOffset && line === 0) {
-    return makeBand(mirrorTop, mirrorHeight, false);
-  }
-  // WebKit 会把 textarea 选区反映到 document Selection，插入符矩形 + 一行行高即目标行；
-  // 拿不到选区矩形（如查找条持有焦点）时回退镜像测量
-  const sel = document.getSelection();
-  if (sel && sel.rangeCount && (sel.anchorNode === src || sel.anchorNode?.parentNode === src)) {
-    const caret = sel.getRangeAt(0).getBoundingClientRect();
-    if (caret.height > 4) {
-      return makeBand(caret.top, caret.height, webkitRowOffset);
-    }
-  }
-  return makeBand(mirrorTop, mirrorHeight, webkitRowOffset);
+  // 只高亮目标标题的首个视觉行：优先取计算后的 line-height（保留小数），
+  // 取不到数值（如 line-height: normal）时用镜像里量出的单行高度兜底
+  const declared = parseFloat(css.lineHeight);
+  const rowHeight = Number.isFinite(declared) && declared > 0 ? declared : mirror.lineHeight;
+  if (!(rowHeight > 0)) return null;
+  // 色带挂在 body 上，必须裁切到 textarea 的内容可视区间，避免长文档底部部分可见时冲出文本框盖住底栏
+  const viewTop = rect.top + borderTop;
+  const viewBottom = viewTop + src.clientHeight;
+  const bandTop = viewTop + mirror.line(line) - src.scrollTop;
+  const top = Math.max(bandTop, viewTop);
+  const bottom = Math.min(bandTop + rowHeight, viewBottom);
+  if (bottom <= top) return null;
+  const band = document.createElement('div');
+  band.className = 'jump-flash jump-flash-band';
+  band.style.top = `${top}px`;
+  band.style.left = `${rect.left + borderLeft + paddingLeft}px`;
+  band.style.width = `${Math.max(0, src.clientWidth - paddingLeft - paddingRight)}px`;
+  band.style.height = `${bottom - top}px`;
+  document.body.append(band);
+  return band;
 }

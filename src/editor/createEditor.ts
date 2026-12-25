@@ -171,12 +171,16 @@ export function createBlueEditor(opts: EditorHostOptions) {
   // 标题高亮的计时器与打断监听（手动滚动 / 编辑立即清除，跳转自身的滚动在宽限期内忽略）
   let headingFlashTimers: number[] = [];
   let headingFlashActive = false;
-  function cancelHeadingFlash(): void {
+  function resetHeadingFlash(): boolean {
+    const active = headingFlashActive;
     for (const t of headingFlashTimers) window.clearTimeout(t);
     headingFlashTimers = [];
-    if (!headingFlashActive) return;
     headingFlashActive = false;
-    editor.view.dispatch(editor.state.tr.setMeta(jumpFlashKey, null));
+    return active;
+  }
+  function cancelHeadingFlash(): void {
+    if (!resetHeadingFlash() || editor.isDestroyed) return;
+    editor.view.dispatch(editor.state.tr.setMeta(jumpFlashKey, null).setMeta('addToHistory', false));
   }
   const headingFlashInterrupts = createFlashInterruptions(cancelHeadingFlash);
 
@@ -688,9 +692,7 @@ export function createBlueEditor(opts: EditorHostOptions) {
         }
         if (flash === null || tr.docChanged) {
           // 编辑/撤销改动文档即清除：同步取消未触发的相位计时器，避免过期相位落在偏移后的错误标题上
-          for (const t of headingFlashTimers) window.clearTimeout(t);
-          headingFlashTimers = [];
-          headingFlashActive = false;
+          resetHeadingFlash();
           return DecorationSet.empty;
         }
         return previous;
@@ -726,6 +728,9 @@ export function createBlueEditor(opts: EditorHostOptions) {
   }
 
   function resetView(doc: PMNode) {
+    // 重建 EditorState 会绕过插件 apply 的 docChanged 清理，必须先取消未触发的旧计时器，
+    // 否则切稿后旧定时器仍会向新文档同位置派发 out 事务
+    resetHeadingFlash();
     const fresh = EditorState.create({ doc, selection: startTextSelection(doc), plugins: editor.state.plugins });
     editor.view.updateState(fresh);
     // 失焦切稿时 ProseMirror 不会改写浏览器原生选区，主动清掉残留高亮避免带进新文档
@@ -877,26 +882,31 @@ export function createBlueEditor(opts: EditorHostOptions) {
       }
     },
     flashHeading(pos: number): void {
-      const $pos = editor.state.doc.resolve(Math.min(pos + 1, editor.state.doc.content.size));
-      if ($pos.parent.type.name !== 'heading') return; // 无精确锚点就跳过，不按文字猜
+      const doc = editor.state.doc;
+      if (typeof pos !== 'number' || !Number.isInteger(pos) || pos < 0 || pos >= doc.content.size) return;
+      const node = doc.nodeAt(pos);
+      if (!node || node.type.name !== 'heading') return; // 无精确锚点就跳过，不按文字猜
       cancelHeadingFlash();
       headingFlashActive = true;
       headingFlashInterrupts.start();
-      const range = { from: $pos.before(), to: $pos.after() };
+      const range = { from: pos, to: pos + node.nodeSize };
       const setPhase = (phase: 'on' | 'out') => {
-        editor.view.dispatch(editor.state.tr.setMeta(jumpFlashKey, { ...range, phase }));
+        editor.view.dispatch(editor.state.tr.setMeta(jumpFlashKey, { ...range, phase }).setMeta('addToHistory', false));
       };
       setPhase('on');
       headingFlashTimers.push(window.setTimeout(() => {
-        if (!headingFlashActive) return; // 已被编辑/滚动打断
+        if (!headingFlashActive || editor.isDestroyed) return; // 已被编辑/滚动打断
         setPhase('out');
         headingFlashTimers.push(window.setTimeout(() => {
-          if (!headingFlashActive) return;
+          if (!headingFlashActive || editor.isDestroyed) return;
           headingFlashActive = false;
           headingFlashTimers = [];
-          editor.view.dispatch(editor.state.tr.setMeta(jumpFlashKey, null));
+          editor.view.dispatch(editor.state.tr.setMeta(jumpFlashKey, null).setMeta('addToHistory', false));
         }, JUMP_FLASH_FADE));
       }, JUMP_FLASH_HOLD));
+    },
+    clearJumpFlash(): void {
+      cancelHeadingFlash();
     },
     refreshFloatingTools(): void {
       tableCtrl.update();
@@ -908,8 +918,8 @@ export function createBlueEditor(opts: EditorHostOptions) {
       updateTypewriterLine(editor);
     },
     destroy(): void {
-      headingFlashInterrupts.dispose();
       cancelHeadingFlash();
+      headingFlashInterrupts.dispose();
       cancelPendingRawHtmlEdits();
       cancelScroll();
       opts.scrollContainer.removeEventListener('scroll', onScrollContainerScroll);

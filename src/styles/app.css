@@ -2297,8 +2297,8 @@ body.focus-mode.is-typing #statusbar:focus-within {
 
 /* ---------- 大纲跳转高亮：约 800ms 停留后 400ms 淡出，独立于查找高亮与撤销记录 ---------- */
 .jump-flash {
-  /* 笺纸/刊物等皮肤未定义 --ui-find-active-bg，用当前皮肤 accent 兜底（accent 也没有时
-     再退到钴蓝），逐皮肤自适应；入场约 150ms 渐显，避免生硬闪现 */
+  /* 六套内置皮肤都从 :where(:root) 继承默认的 --ui-find-active-bg；这里保留 color-mix 作为
+     自定义主题未定义该变量时的兜底，按当前 accent 取 25%（accent 也没有时退回钴蓝） */
   background-color: var(--ui-find-active-bg, color-mix(in srgb, var(--ui-accent, #1954BC) 25%, transparent));
   border-radius: 4px;
   transition: background-color 150ms ease;

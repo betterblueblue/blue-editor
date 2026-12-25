@@ -333,6 +333,10 @@ export function createSplitScroll(elements: HTMLElement[], cancel: () => void) {
   document.fonts?.addEventListener('loadingdone', () => { clearMirrors(); invalidate(); });
   return {
     stop, invalidate,
+    /** 大纲跳转高亮用：预览侧某源码行对应的块元素，无精确锚点返回 null */
+    previewAnchor(line: number): Element | null {
+      return preview.find(a => a.line === line)?.element ?? null;
+    },
     editing(side: Side) {
       takeSide(side);
       pending = true;

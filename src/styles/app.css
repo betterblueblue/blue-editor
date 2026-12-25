@@ -2295,6 +2295,34 @@ body.focus-mode.is-typing #statusbar:focus-within {
   box-shadow: 0 0 0 1px var(--ui-accent);
 }
 
+/* ---------- 大纲跳转高亮：约 800ms 停留后 400ms 淡出，独立于查找高亮与撤销记录 ---------- */
+.jump-flash {
+  /* 笺纸/刊物等皮肤未定义 --ui-find-active-bg，用当前皮肤 accent 兜底（accent 也没有时
+     再退到钴蓝），逐皮肤自适应；入场约 150ms 渐显，避免生硬闪现 */
+  background-color: var(--ui-find-active-bg, color-mix(in srgb, var(--ui-accent, #1954BC) 25%, transparent));
+  border-radius: 4px;
+  transition: background-color 150ms ease;
+}
+
+.jump-flash.jump-flash-out {
+  background-color: transparent;
+  transition: background-color 400ms ease;
+}
+
+.jump-flash-band {
+  position: fixed;
+  z-index: 20;
+  pointer-events: none;
+  border-radius: 3px;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .jump-flash,
+  .jump-flash.jump-flash-out {
+    transition: none;
+  }
+}
+
 /* ---------- 浮动磨砂交互层：斜杠菜单 / 表格工具条 / 文本气泡 / 公式浮层 ---------- */
 .floating-menu {
   position: fixed;

@@ -12,6 +12,9 @@ function layout(value: string, width: number, styles: string[], wrap: string) {
   div.style.cssText = `position:fixed;left:-100000px;top:0;visibility:hidden;pointer-events:none;box-sizing:content-box;width:${width}px;padding:0;border:0;margin:0;white-space:pre-wrap;`;
   if (wrap === 'off') div.style.whiteSpace = 'pre';
   properties.forEach((name, i) => div.style.setProperty(name, styles[i]));
+  // WebKit 的 textarea 内层编辑器 UA 样式带 overflow-wrap: break-word（长行会折行），
+  // 而 textarea 元素的 computed style 不反映它——镜像不折就会整体少算行数（色带/定位偏上一行）
+  div.style.setProperty('overflow-wrap', 'anywhere');
   // 仅在末尾空行补一个换行，让最后一行也有可测量的字符。
   const text = document.createTextNode(!value || value.endsWith('\n') ? value + '\n' : value);
   div.append(text);

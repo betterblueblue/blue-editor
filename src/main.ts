@@ -74,6 +74,7 @@ import {
   selectSourceRange,
   type FindCmdDeps,
 } from './ui/findAndCmd';
+import { flashJumpTargets, flashSourceLine } from './ui/jumpFlash';
 import {
   bindHelpDialogEvents,
   initHelpDialog,
@@ -602,11 +603,10 @@ function resolvePeekIndex(targets: PeekTarget[]) {
 function jumpPeek(target: PeekTarget) {
   const src = currentSource();
   if (!src) {
-    if (target.headingPos != null) blueEd.scrollToPos(target.headingPos);
+    if (target.headingPos != null) jumpToHeadingPos(target.headingPos, 'pm');
     return;
   }
-  const pos = lineStarts(src.value)[target.sourceLine] ?? src.value.length;
-  selectSourceRange(pos, pos, src);
+  jumpToHeadingPos(lineStarts(src.value)[target.sourceLine] ?? src.value.length, 'md');
 }
 const immersivePeek = createImmersivePeek({
   container: peekHost, trigger: peekTrigger, getMarkdown: getCurrentMarkdown,
@@ -925,8 +925,11 @@ initFindAndCmd({
   getEditorHost: () => usesSource() ? {
     ...blueEd,
     getHeadings: sourceHeadings,
-    scrollToPos: (pos: number) => selectSourceRange(pos, pos),
-  } : blueEd,
+    scrollToPos: (pos: number) => jumpToHeadingPos(pos, 'md'),
+  } : {
+    ...blueEd,
+    scrollToPos: (pos: number) => jumpToHeadingPos(pos, 'pm'),
+  },
   getSettings: () => settings,
   showToast,
   toggleSidebar,
@@ -3224,6 +3227,34 @@ function sourceHeadings() {
   return extractPeekTargets(md).filter(t => t.kind === 'heading').map(t => ({ level: t.level, text: t.label, pos: starts[t.sourceLine] }));
 }
 
+// 大纲侧栏 / ⌘J 大纲面板 / 命令面板「跳转到：标题」共用的标题跳转：定位后短暂高亮目标（路线图「大纲跳转高亮」）。
+// mode 标明 pos 的坐标系：'md' 是源文偏移（源码大纲/⌘J 换算后），'pm' 是编辑器文档位置（所见即所得大纲），
+// 二者不可混用——所见即所得 + 分屏时 currentSource() 会返回右栏源码，按它猜会拿错坐标系
+function jumpToHeadingPos(pos: number, mode: 'md' | 'pm'): void {
+  const src = mode === 'md' ? currentSource() : null;
+  if (src) {
+    // 大文件暂停行位测量，保持纯定位
+    if (isLargeFile()) {
+      selectSourceRange(pos, pos, src);
+      return;
+    }
+    selectSourceRange(pos, pos, src);
+    const line = src.value.slice(0, pos).split('\n').length - 1;
+    const targets: (Element | { el: Element; ephemeral: true } | null)[] = [];
+    const band = flashSourceLine(src, pos);
+    if (band) targets.push({ el: band, ephemeral: true });
+    // 分屏时预览侧对应标题同批着色；无精确锚点就跳过，不按文字猜
+    if (usesSplit()) {
+      const preview = splitScroll.previewAnchor(line);
+      if (preview) targets.push(preview);
+    }
+    flashJumpTargets(targets);
+    return;
+  }
+  blueEd.scrollToPos(pos);
+  blueEd.flashHeading(pos);
+}
+
 function renderOutline(): void {
   const ul = $('outline-list');
   ul.innerHTML = '';
@@ -3238,7 +3269,7 @@ function renderOutline(): void {
     li.className = `lv${Math.min(4, h.level)}`;
     li.textContent = h.text;
     li.title = h.text;
-    li.addEventListener('click', () => usesSource() ? selectSourceRange(h.pos, h.pos) : blueEd.scrollToPos(h.pos));
+    li.addEventListener('click', () => jumpToHeadingPos(h.pos, usesSource() ? 'md' : 'pm'));
     ul.appendChild(li);
   }
 }

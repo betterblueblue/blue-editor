@@ -10,6 +10,7 @@ import { Decoration, DecorationSet, type EditorView } from '@tiptap/pm/view';
 import StarterKit from '@tiptap/starter-kit';
 import Link, { isAllowedUri as defaultLinkIsAllowedUri } from '@tiptap/extension-link';
 import Placeholder from '@tiptap/extension-placeholder';
+import { createFlashInterruptions, JUMP_FLASH_FADE, JUMP_FLASH_HOLD } from '../ui/jumpFlash';
 import Table from '@tiptap/extension-table';
 import TableRow from '@tiptap/extension-table-row';
 import TableCell from '@tiptap/extension-table-cell';
@@ -53,6 +54,7 @@ function linkHoverHint(href: string): string {
 }
 
 const findHighlightKey = new PluginKey<DecorationSet>('findHighlight');
+const jumpFlashKey = new PluginKey<DecorationSet>('jumpFlash');
 const imageAnchorKey = new PluginKey<Map<symbol, number>>('imageAnchors');
 
 // 锚点只存在于插件状态里，不改动正文、选区和撤销历史。
@@ -166,6 +168,17 @@ export function createBlueEditor(opts: EditorHostOptions) {
     restoreFrame = typewriterRafId = 0;
   }
   const located = () => opts.scrollContainer.dispatchEvent(new Event('split-locate'));
+  // 标题高亮的计时器与打断监听（手动滚动 / 编辑立即清除，跳转自身的滚动在宽限期内忽略）
+  let headingFlashTimers: number[] = [];
+  let headingFlashActive = false;
+  function cancelHeadingFlash(): void {
+    for (const t of headingFlashTimers) window.clearTimeout(t);
+    headingFlashTimers = [];
+    if (!headingFlashActive) return;
+    headingFlashActive = false;
+    editor.view.dispatch(editor.state.tr.setMeta(jumpFlashKey, null));
+  }
+  const headingFlashInterrupts = createFlashInterruptions(cancelHeadingFlash);
 
   const getTopLevelBlockDom = (editor: Editor): HTMLElement | null => {
     const { from } = editor.state.selection;
@@ -662,6 +675,29 @@ export function createBlueEditor(opts: EditorHostOptions) {
     },
     props: { decorations: (state) => findHighlightKey.getState(state) },
   }));
+  // 大纲跳转后的标题高亮：独立 node 装饰，重绘时由 PM 自动保持，不进撤销、不碰查找高亮
+  editor.registerPlugin(new Plugin({
+    key: jumpFlashKey,
+    state: {
+      init: () => DecorationSet.empty,
+      apply(tr, previous) {
+        const flash: { from: number; to: number; phase: 'on' | 'out' } | null | undefined = tr.getMeta(jumpFlashKey);
+        if (flash) {
+          const cls = flash.phase === 'out' ? 'jump-flash jump-flash-out' : 'jump-flash';
+          return DecorationSet.create(tr.doc, [Decoration.node(flash.from, flash.to, { class: cls })]);
+        }
+        if (flash === null || tr.docChanged) {
+          // 编辑/撤销改动文档即清除：同步取消未触发的相位计时器，避免过期相位落在偏移后的错误标题上
+          for (const t of headingFlashTimers) window.clearTimeout(t);
+          headingFlashTimers = [];
+          headingFlashActive = false;
+          return DecorationSet.empty;
+        }
+        return previous;
+      },
+    },
+    props: { decorations: (state) => jumpFlashKey.getState(state) },
+  }));
 
   slashCtrl = new SlashMenuController(opts.slashMenuEl, editor);
   tableCtrl = new TableToolbarController(opts.tableBarEl, editor);
@@ -840,6 +876,28 @@ export function createBlueEditor(opts: EditorHostOptions) {
         // 忽略边界定位异常
       }
     },
+    flashHeading(pos: number): void {
+      const $pos = editor.state.doc.resolve(Math.min(pos + 1, editor.state.doc.content.size));
+      if ($pos.parent.type.name !== 'heading') return; // 无精确锚点就跳过，不按文字猜
+      cancelHeadingFlash();
+      headingFlashActive = true;
+      headingFlashInterrupts.start();
+      const range = { from: $pos.before(), to: $pos.after() };
+      const setPhase = (phase: 'on' | 'out') => {
+        editor.view.dispatch(editor.state.tr.setMeta(jumpFlashKey, { ...range, phase }));
+      };
+      setPhase('on');
+      headingFlashTimers.push(window.setTimeout(() => {
+        if (!headingFlashActive) return; // 已被编辑/滚动打断
+        setPhase('out');
+        headingFlashTimers.push(window.setTimeout(() => {
+          if (!headingFlashActive) return;
+          headingFlashActive = false;
+          headingFlashTimers = [];
+          editor.view.dispatch(editor.state.tr.setMeta(jumpFlashKey, null));
+        }, JUMP_FLASH_FADE));
+      }, JUMP_FLASH_HOLD));
+    },
     refreshFloatingTools(): void {
       tableCtrl.update();
       if (editor.view.hasFocus()) bubbleCtrl.update();
@@ -850,6 +908,8 @@ export function createBlueEditor(opts: EditorHostOptions) {
       updateTypewriterLine(editor);
     },
     destroy(): void {
+      headingFlashInterrupts.dispose();
+      cancelHeadingFlash();
       cancelPendingRawHtmlEdits();
       cancelScroll();
       opts.scrollContainer.removeEventListener('scroll', onScrollContainerScroll);

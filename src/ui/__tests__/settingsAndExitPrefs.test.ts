@@ -9,7 +9,27 @@ const page = new DOMParser().parseFromString(rawIndex, 'text/html');
 const bootCode = readFileSync('public/boot.js', 'utf8');
 const LS_SIDEBAR = 'blue-editor:boot-sidebar';
 const LS_IMMERSIVE = 'blue-editor:boot-immersive';
+const LS_OUTLINE_DOCK = 'blue-editor:boot-outline-dock';
+const LS_SIDEBAR_WIDTH = 'blue-editor:boot-sidebar-width';
 const cleanup: (() => void)[] = [];
+let savedInnerWidth: PropertyDescriptor | undefined;
+
+/** 在指定视口宽度下执行真实的 public/boot.js */
+function runBootScriptAt(width: number, win: unknown = window) {
+  if (!savedInnerWidth) savedInnerWidth = Object.getOwnPropertyDescriptor(window, 'innerWidth');
+  Object.defineProperty(window, 'innerWidth', { configurable: true, writable: true, value: width });
+  runBootScript(win);
+}
+
+function setViewportWidth(width: number) {
+  if (!savedInnerWidth) savedInnerWidth = Object.getOwnPropertyDescriptor(window, 'innerWidth');
+  Object.defineProperty(window, 'innerWidth', { configurable: true, writable: true, value: width });
+}
+
+const cssSidebarWidth = () => parseFloat(document.documentElement.style.getPropertyValue('--sidebar-width')) || 248;
+const layoutRect = (width: number, left = 0) => ({
+  left, top: 0, right: left + width, bottom: 800, width, height: 800, x: left, y: 0, toJSON: () => ({}),
+}) as DOMRect;
 
 const tick = (ms = 0) => vi.advanceTimersByTimeAsync(ms);
 async function flush(times = 12) {
@@ -46,6 +66,8 @@ afterEach(() => {
   document.body.replaceChildren();
   document.body.className = '';
   document.documentElement.className = '';
+  document.documentElement.removeAttribute('style');
+  if (savedInnerWidth) { Object.defineProperty(window, 'innerWidth', savedInnerWidth); savedInnerWidth = undefined; }
   delete document.documentElement.dataset.skin;
   delete document.documentElement.dataset.immersiveWing;
   delete (window as unknown as Record<string, unknown>).__TAURI_INTERNALS__;
@@ -66,6 +88,10 @@ interface BootOptions {
   motion?: boolean;
   /** 测真实 bridge.settingsGet / settingsReadRaw 与 wasSettingsLoadFailed 状态，不绕过启动加载标志 */
   realSettings?: boolean;
+  /** 模拟启动读取设置直接失败（损坏配置） */
+  settingsFail?: boolean;
+  /** 模拟 #workspace 与 #sidebar 的实测宽度；左栏宽度省略时读取当前 --sidebar-width */
+  layout?: { workspaceWidth: number; sidebarWidth?: number };
 }
 
 async function boot(settings: AppSettings = {}, opts: BootOptions = {}) {
@@ -97,7 +123,10 @@ async function boot(settings: AppSettings = {}, opts: BootOptions = {}) {
   const runtime = await import('../../services/bridge');
   const { bridge } = runtime;
   const prefs: AppSettings = { autoSave: false, autoCheckUpdate: false, ...settings };
-  let settingsGetImpl = async (): Promise<unknown> => prefs;
+  let settingsGetImpl = async (): Promise<unknown> => {
+    if (opts.settingsFail) throw new Error('模拟配置损坏');
+    return prefs;
+  };
   let tauriInvoke: ReturnType<typeof vi.fn> | undefined;
   let settingsGet: ReturnType<typeof vi.spyOn> | undefined;
   if (opts.realSettings) {
@@ -136,7 +165,11 @@ async function boot(settings: AppSettings = {}, opts: BootOptions = {}) {
   vi.spyOn(bridge, 'draftSave').mockResolvedValue(undefined);
   const draftClear = vi.spyOn(bridge, 'draftClear').mockResolvedValue(undefined);
   vi.spyOn(bridge, 'themesList').mockResolvedValue([]);
-  vi.spyOn(bridge, 'onWindowCloseRequested').mockResolvedValue(() => {});
+  let closeHandler: ((ev: { preventDefault: () => void }) => void | Promise<void>) | null = null;
+  vi.spyOn(bridge, 'onWindowCloseRequested').mockImplementation(async cb => {
+    closeHandler = cb as typeof closeHandler;
+    return () => {};
+  });
   const saveSession = vi.spyOn(bridge, 'sessionSave').mockResolvedValue(true);
   const error = opts.failBoot ? vi.spyOn(console, 'error').mockImplementation(() => {}) : undefined;
   if (opts.failBoot) {
@@ -159,22 +192,43 @@ async function boot(settings: AppSettings = {}, opts: BootOptions = {}) {
     __blueV1?: {
       editor: ReturnType<typeof createBlueEditor>;
       openSettingsDialog: (tab?: string) => Promise<void>;
+      openCmdPalette: (query?: string) => void;
       getMarkdown: () => string;
     };
   };
   delete win.__blueV1;
+  const layoutState = opts.layout
+    ? { workspaceWidth: opts.layout.workspaceWidth, sidebarWidth: opts.layout.sidebarWidth }
+    : null;
+  if (layoutState) {
+    $('workspace').getBoundingClientRect = () => layoutRect(layoutState.workspaceWidth);
+    $('sidebar').getBoundingClientRect = () => layoutRect(layoutState.sidebarWidth ?? cssSidebarWidth());
+  }
+  /** 运行中改变模拟的工作区/左栏宽度，并像真实浏览器一样触发一次尺寸观察 */
+  const setLayout = async (next: { workspaceWidth?: number; sidebarWidth?: number }) => {
+    if (!layoutState) throw new Error('本次启动未启用布局模拟');
+    if (next.workspaceWidth !== undefined) layoutState.workspaceWidth = next.workspaceWidth;
+    if (next.sidebarWidth !== undefined) layoutState.sidebarWidth = next.sidebarWidth;
+    window.dispatchEvent(new Event('resize'));
+    await Promise.resolve();
+    await Promise.resolve();
+  };
+  const requestClose = async () => {
+    expect(closeHandler).toBeTruthy();
+    await closeHandler!({ preventDefault() {} });
+  };
   await import('../../main');
   if (opts.failBoot) {
     await vi.waitFor(() => expect(error).toHaveBeenCalled());
     vi.useFakeTimers();
-    return { runtime, bridge, app: undefined as never, prefs, settingsGet, settingsReadRaw, setSettingsGetImpl, tauriInvoke, saveSettings, saveSession, write, read, destroy, draftClear, media, error, windowsTake, windowsClosing };
+    return { runtime, bridge, app: undefined as never, prefs, settingsGet, settingsReadRaw, setSettingsGetImpl, tauriInvoke, saveSettings, saveSession, write, read, destroy, draftClear, media, error, windowsTake, windowsClosing, setLayout, requestClose };
   }
   await vi.waitFor(() => expect(win.__blueV1).toBeTruthy());
   const app = win.__blueV1!;
   app.editor.editor.view.setProps({ handleScrollToSelection: () => true });
   cleanup.push(() => app.editor.destroy());
   vi.useFakeTimers();
-  return { runtime, bridge, app, prefs, settingsGet, settingsReadRaw, setSettingsGetImpl, tauriInvoke, saveSettings, saveSession, write, read, destroy, draftClear, media, error, windowsTake, windowsClosing };
+  return { runtime, bridge, app, prefs, settingsGet, settingsReadRaw, setSettingsGetImpl, tauriInvoke, saveSettings, saveSession, write, read, destroy, draftClear, media, error, windowsTake, windowsClosing, setLayout, requestClose };
 }
 describe('设置中心轻整理', () => {
   it('严格保持 3 个页签，第二个页签更名为「写作与文件」', () => {
@@ -452,6 +506,423 @@ describe('启动与退出偏好', () => {
     expect(error).toHaveBeenCalled();
     expect(document.documentElement.classList.contains('boot-sidebar-hidden')).toBe(false);
     expect(document.documentElement.classList.contains('boot-immersive')).toBe(false);
+  });
+
+  it('bootstrap 异常兜底同时清掉右栏占位与临时宽度，把列表归还左栏并恢复默认文件页', async () => {
+    document.documentElement.classList.add('boot-sidebar-hidden', 'boot-immersive', 'boot-outline-right');
+    document.documentElement.style.setProperty('--boot-sidebar-width', '300px');
+    document.documentElement.style.setProperty('--sidebar-width', '300px');
+    const { error } = await boot({ outlineDock: 'right' }, { failBoot: true });
+    expect(error).toHaveBeenCalled();
+    expect(document.documentElement.classList.contains('boot-outline-right')).toBe(false);
+    expect(document.documentElement.classList.contains('boot-immersive')).toBe(false);
+    expect(document.documentElement.style.getPropertyValue('--boot-sidebar-width')).toBe('');
+    expect($('outline-dock').classList.contains('hidden')).toBe(true);
+    expect($('outline-dock').hasAttribute('inert')).toBe(true);
+    expect($('outline-list').parentElement?.id).toBe('pane-outline');
+    expect($('workspace').style.getPropertyValue('--outline-reserve')).toBe('0px');
+    expect($('pane-files').classList.contains('hidden')).toBe(false);
+    expect($('pane-outline').classList.contains('hidden')).toBe(true);
+    expect($('pane-search').classList.contains('hidden')).toBe(true);
+    expect(document.querySelector('.stab.active')?.getAttribute('data-pane')).toBe('files');
+  });
+
+  it('启动异常清理后尺寸回调不再挤出空右栏：列表留在左栏、右栏隐藏、无预留、左侧大纲页签可见', async () => {
+    const { error, setLayout } = await boot(
+      { outlineDock: 'right', sidebar: true, sidebarWidth: 248 },
+      { failBoot: true, layout: { workspaceWidth: 1366, sidebarWidth: 248 } },
+    );
+    expect(error).toHaveBeenCalled();
+    expect($('outline-list').parentElement?.id).toBe('pane-outline');
+    expect($('outline-dock').classList.contains('hidden')).toBe(true);
+    expect($('workspace').style.getPropertyValue('--outline-reserve')).toBe('0px');
+    expect(document.getElementById('tab-outline')!.classList.contains('hidden')).toBe(false);
+
+    // 兜底态下工作区宽度变化触发 resize 与布局微任务：不再按右侧偏好摆放空右栏
+    await setLayout({ workspaceWidth: 1367 });
+    await Promise.resolve();
+    await Promise.resolve();
+    expect($('outline-list').parentElement?.id).toBe('pane-outline');
+    expect($('outline-dock').classList.contains('hidden')).toBe(true);
+    expect($('outline-dock').hasAttribute('inert')).toBe(true);
+    expect($('workspace').style.getPropertyValue('--outline-reserve')).toBe('0px');
+    expect(document.getElementById('tab-outline')!.classList.contains('hidden')).toBe(false);
+    expect(document.querySelector('.stab.active')?.getAttribute('data-pane')).toBe('files');
+    expect($('pane-files').classList.contains('hidden')).toBe(false);
+    expect($('pane-outline').classList.contains('hidden')).toBe(true);
+  });
+});
+
+describe('public/boot.js 右侧大纲首帧占位', () => {
+  const root = () => document.documentElement;
+
+  it('缓存命中且宽窗非沉浸：加占位类并写入临时左栏宽度', () => {
+    localStorage.setItem(LS_SIDEBAR, '1');
+    localStorage.setItem(LS_IMMERSIVE, '0');
+    localStorage.setItem(LS_OUTLINE_DOCK, 'right');
+    localStorage.setItem(LS_SIDEBAR_WIDTH, '248');
+    runBootScriptAt(1366);
+    expect(root().classList.contains('boot-outline-right')).toBe(true);
+    expect(root().style.getPropertyValue('--boot-sidebar-width')).toBe('248px');
+  });
+
+  it('左栏收起时按 0 计算左宽且不写临时宽度：968 达标，967 与 610 不占位', () => {
+    localStorage.setItem(LS_SIDEBAR, '0');
+    localStorage.setItem(LS_OUTLINE_DOCK, 'right');
+    localStorage.setItem(LS_SIDEBAR_WIDTH, '520');
+    runBootScriptAt(968);
+    expect(root().classList.contains('boot-outline-right')).toBe(true);
+    expect(root().style.getPropertyValue('--boot-sidebar-width')).toBe('');
+    root().className = '';
+    root().removeAttribute('style');
+    runBootScriptAt(967);
+    expect(root().classList.contains('boot-outline-right')).toBe(false);
+    root().className = '';
+    runBootScriptAt(610);
+    expect(root().classList.contains('boot-outline-right')).toBe(false);
+  });
+
+  it('启动沉浸优先：即使缓存为右停靠也不添加占位类', () => {
+    localStorage.setItem(LS_IMMERSIVE, '1');
+    localStorage.setItem(LS_OUTLINE_DOCK, 'right');
+    localStorage.setItem(LS_SIDEBAR_WIDTH, '248');
+    runBootScriptAt(1600);
+    expect(root().classList.contains('boot-immersive')).toBe(true);
+    expect(root().classList.contains('boot-outline-right')).toBe(false);
+    expect(root().style.getPropertyValue('--boot-sidebar-width')).toBe('248px');
+  });
+
+  it('宽度缺失或非法按 248 计算；合法宽度 520 在 1216 宽时放不下', () => {
+    localStorage.setItem(LS_OUTLINE_DOCK, 'right');
+    for (const raw of [null, '', 'abc', '248.5', '179', '521', '0', '-5']) {
+      root().className = '';
+      root().removeAttribute('style');
+      if (raw === null) localStorage.removeItem(LS_SIDEBAR_WIDTH);
+      else localStorage.setItem(LS_SIDEBAR_WIDTH, raw);
+      runBootScriptAt(1216); // 1216 - 248 = 968 恰好达标
+      expect(root().classList.contains('boot-outline-right'), String(raw)).toBe(true);
+    }
+    root().className = '';
+    root().removeAttribute('style');
+    localStorage.setItem(LS_SIDEBAR_WIDTH, '520');
+    runBootScriptAt(1216); // 左宽 min(520, 0.45×1216=547.2) = 520 → 696 < 968
+    expect(root().classList.contains('boot-outline-right')).toBe(false);
+    expect(root().style.getPropertyValue('--boot-sidebar-width')).toBe('520px');
+  });
+
+  it('1500 宽且宽左栏 520 时恰好达标，1400 或 760 宽不占位', () => {
+    localStorage.setItem(LS_OUTLINE_DOCK, 'right');
+    localStorage.setItem(LS_SIDEBAR_WIDTH, '520');
+    runBootScriptAt(1500); // 1500 - 520 = 980 ≥ 968
+    expect(root().classList.contains('boot-outline-right')).toBe(true);
+    root().className = '';
+    root().removeAttribute('style');
+    runBootScriptAt(1400); // 1400 - 520 = 880 < 968
+    expect(root().classList.contains('boot-outline-right')).toBe(false);
+    root().className = '';
+    root().removeAttribute('style');
+    localStorage.setItem(LS_SIDEBAR_WIDTH, '248');
+    runBootScriptAt(760);
+    expect(root().classList.contains('boot-outline-right')).toBe(false);
+  });
+
+  it('localStorage 不可用时不阻断，也不添加任何占位类', () => {
+    const blocked = { get localStorage() { throw new Error('denied'); } };
+    expect(() => runBootScriptAt(1366, blocked)).not.toThrow();
+    expect(root().classList.contains('boot-outline-right')).toBe(false);
+  });
+});
+
+describe('右侧大纲停靠的保存、启动与首帧缓存', () => {
+  const runPalette = (app: { openCmdPalette: (q?: string) => void }, title: string) => {
+    app.openCmdPalette(title);
+    const item = [...document.querySelectorAll<HTMLElement>('#cmd-list .cmd-item')]
+      .find(el => (el.querySelector('.cmd-item-title')?.textContent || '').trim() === title);
+    expect(item, title).toBeTruthy();
+    item!.click();
+  };
+
+  it('首次读取成功：初始化已确认方向与宽度并写入首帧缓存，不改写配置', async () => {
+    const { saveSettings } = await boot({}, { layout: { workspaceWidth: 1366, sidebarWidth: 248 } });
+    expect(document.documentElement.className).not.toContain('boot-');
+    expect(localStorage.getItem(LS_OUTLINE_DOCK)).toBe('left');
+    expect(localStorage.getItem(LS_SIDEBAR_WIDTH)).toBe('248');
+    expect($('outline-dock').classList.contains('hidden')).toBe(true);
+    expect($('outline-list').parentElement?.id).toBe('pane-outline');
+    expect($('workspace').style.getPropertyValue('--outline-reserve')).toBe('0px');
+    expect(saveSettings).not.toHaveBeenCalled();
+  });
+
+  it('缓存猜右但真实设置是左：启动完成按真实值纠正，不残留占位与启动类', async () => {
+    localStorage.setItem(LS_SIDEBAR, '1');
+    localStorage.setItem(LS_OUTLINE_DOCK, 'right');
+    localStorage.setItem(LS_SIDEBAR_WIDTH, '248');
+    runBootScriptAt(1366);
+    expect(document.documentElement.classList.contains('boot-outline-right')).toBe(true);
+    await boot({ outlineDock: 'left', sidebar: true, sidebarWidth: 300, sidebarPane: 'files' }, { layout: { workspaceWidth: 1366, sidebarWidth: 300 } });
+    expect(document.documentElement.className).not.toContain('boot-');
+    expect(document.documentElement.style.getPropertyValue('--boot-sidebar-width')).toBe('');
+    expect($('outline-dock').classList.contains('hidden')).toBe(true);
+    expect($('outline-list').parentElement?.id).toBe('pane-outline');
+    expect($('workspace').style.getPropertyValue('--outline-reserve')).toBe('0px');
+    expect(localStorage.getItem(LS_OUTLINE_DOCK)).toBe('left');
+    expect(localStorage.getItem(LS_SIDEBAR_WIDTH)).toBe('300');
+  });
+
+  it('缓存为左但真实设置为右：启动完成显示右栏、隐藏左侧大纲页签，列表只有一份', async () => {
+    const { saveSettings } = await boot(
+      { outlineDock: 'right', sidebar: true, sidebarPane: 'outline', sidebarWidth: 248 },
+      { layout: { workspaceWidth: 1366, sidebarWidth: 248 } },
+    );
+    expect(document.documentElement.className).not.toContain('boot-');
+    expect($('outline-dock').classList.contains('hidden')).toBe(false);
+    expect($('outline-dock').hasAttribute('inert')).toBe(false);
+    expect($('outline-dock').inert).toBe(false);
+    expect($('outline-list').parentElement).toBe($('outline-dock'));
+    expect(document.querySelectorAll('#outline-list')).toHaveLength(1);
+    expect($('pane-files').classList.contains('hidden')).toBe(false);
+    expect($('pane-outline').classList.contains('hidden')).toBe(true);
+    const tabOutline = document.getElementById('tab-outline') as HTMLButtonElement;
+    expect(tabOutline.classList.contains('hidden')).toBe(true);
+    expect(tabOutline.classList.contains('active')).toBe(false);
+    expect(tabOutline.getAttribute('aria-selected')).toBe('false');
+    expect(tabOutline.tabIndex).toBe(-1);
+    expect(document.querySelector('.stab.active')?.getAttribute('data-pane')).toBe('files');
+    expect($('workspace').style.getPropertyValue('--outline-reserve')).toBe('var(--outline-dock-width)');
+    expect(localStorage.getItem(LS_OUTLINE_DOCK)).toBe('right');
+    expect(localStorage.getItem(LS_SIDEBAR_WIDTH)).toBe('248');
+    expect(saveSettings).not.toHaveBeenCalled();
+  });
+
+  it('启动沉浸期间不露右栏，退出 F11 当帧显示右栏且不改偏好', async () => {
+    localStorage.setItem(LS_IMMERSIVE, '1');
+    localStorage.setItem(LS_OUTLINE_DOCK, 'right');
+    localStorage.setItem(LS_SIDEBAR_WIDTH, '248');
+    runBootScriptAt(1366);
+    const { saveSettings } = await boot(
+      { outlineDock: 'right', launchImmersive: true, sidebar: true, sidebarPane: 'outline', sidebarWidth: 248 },
+      { layout: { workspaceWidth: 1366, sidebarWidth: 248 } },
+    );
+    expect(document.body.classList.contains('immersive-mode')).toBe(true);
+    expect(document.documentElement.className).not.toContain('boot-');
+    expect($('outline-dock').classList.contains('hidden')).toBe(true);
+    expect($('outline-list').parentElement).toBe($('outline-dock'));
+    expect($('workspace').style.getPropertyValue('--outline-reserve')).toBe('var(--outline-dock-width)');
+    expect(saveSettings).not.toHaveBeenCalledWith(expect.objectContaining({ outlineDock: expect.anything() }));
+    window.dispatchEvent(new KeyboardEvent('keydown', { key: 'F11' }));
+    expect(document.body.classList.contains('immersive-mode')).toBe(false);
+    expect($('outline-dock').classList.contains('hidden')).toBe(false);
+    expect($('outline-dock').hasAttribute('inert')).toBe(false);
+    expect($('outline-list').parentElement).toBe($('outline-dock'));
+    expect($('pane-files').classList.contains('hidden')).toBe(false);
+    expect($('pane-outline').classList.contains('hidden')).toBe(true);
+    expect(saveSettings).not.toHaveBeenCalledWith(expect.objectContaining({ outlineDock: expect.anything() }));
+  });
+
+  it('配置读取失败：按左侧运行、跳过新字段写入与缓存更新，同一条提示补充只在当前窗口生效', async () => {
+    localStorage.setItem(LS_OUTLINE_DOCK, 'right');
+    const { app, saveSettings, runtime } = await boot({}, { realSettings: true, settingsFail: true });
+    expect(runtime.wasSettingsLoadFailed()).toBe(true);
+    expect($('toast').textContent).toBe('设置读取失败，本次已暂停自动保存');
+    expect(localStorage.getItem(LS_OUTLINE_DOCK)).toBe('right');
+    expect(localStorage.getItem(LS_SIDEBAR_WIDTH)).toBe(null);
+    runPalette(app, '大纲停靠到右侧');
+    await flush();
+    expect($('toast').textContent).toBe('窗口较窄，大纲暂留左侧。拉宽窗口后会移到右侧。这次调整只在当前窗口生效');
+    expect(saveSettings).not.toHaveBeenCalledWith(expect.objectContaining({ outlineDock: expect.anything() }));
+  });
+
+  it('配置读取失败且窗口足够宽：停靠右侧与收回左侧都提示仅当前窗口生效，仍不写设置与缓存', async () => {
+    localStorage.setItem(LS_OUTLINE_DOCK, 'left');
+    localStorage.setItem(LS_SIDEBAR_WIDTH, '248');
+    const { app, saveSettings, runtime } = await boot(
+      { sidebar: true, sidebarPane: 'outline', sidebarWidth: 248 },
+      { realSettings: true, settingsFail: true, layout: { workspaceWidth: 1366, sidebarWidth: 248 } },
+    );
+    expect(runtime.wasSettingsLoadFailed()).toBe(true);
+    expect($('outline-dock').classList.contains('hidden')).toBe(true);
+
+    runPalette(app, '大纲停靠到右侧');
+    await flush();
+    expect($('outline-list').parentElement).toBe($('outline-dock'));
+    expect($('outline-dock').classList.contains('hidden')).toBe(false);
+    expect($('toast').textContent).toBe('已停靠到右侧，设置读取失败，这次调整只在当前窗口生效');
+    expect(saveSettings).not.toHaveBeenCalledWith(expect.objectContaining({ outlineDock: expect.anything() }));
+    expect(localStorage.getItem(LS_OUTLINE_DOCK)).toBe('left');
+    expect(localStorage.getItem(LS_SIDEBAR_WIDTH)).toBe('248');
+
+    runPalette(app, '大纲收回左侧');
+    await flush();
+    expect($('outline-list').parentElement?.id).toBe('pane-outline');
+    expect($('outline-dock').classList.contains('hidden')).toBe(true);
+    expect($('toast').textContent).toBe('已收回左侧，设置读取失败，这次调整只在当前窗口生效');
+    expect(saveSettings).not.toHaveBeenCalledWith(expect.objectContaining({ outlineDock: expect.anything() }));
+    expect(localStorage.getItem(LS_OUTLINE_DOCK)).toBe('left');
+    expect(localStorage.getItem(LS_SIDEBAR_WIDTH)).toBe('248');
+  });
+
+  it('停靠与收回只提交方向补丁，成功后更新首帧缓存；写入失败保留窗口布局与旧缓存并提示', async () => {
+    const { app, saveSettings } = await boot(
+      { outlineDock: 'left', sidebar: true, sidebarPane: 'outline', sidebarWidth: 248 },
+      { layout: { workspaceWidth: 1366, sidebarWidth: 248 } },
+    );
+    await flush();
+    saveSettings.mockClear();
+    runPalette(app, '大纲停靠到右侧');
+    await flush();
+    expect(saveSettings).toHaveBeenCalledWith({ outlineDock: 'right' });
+    expect(saveSettings.mock.calls.filter(call => 'outlineDock' in (call[0] as object))
+      .every(call => Object.keys(call[0] as object).length === 1)).toBe(true);
+    expect(localStorage.getItem(LS_OUTLINE_DOCK)).toBe('right');
+    expect($('outline-list').parentElement).toBe($('outline-dock'));
+    expect($('outline-dock').classList.contains('hidden')).toBe(false);
+
+    saveSettings.mockClear();
+    saveSettings.mockRejectedValueOnce(new Error('磁盘已满'));
+    runPalette(app, '大纲收回左侧');
+    await flush();
+    expect(saveSettings).toHaveBeenCalledWith({ outlineDock: 'left' });
+    expect($('outline-list').parentElement?.id).toBe('pane-outline');
+    expect($('outline-dock').classList.contains('hidden')).toBe(true);
+    expect(localStorage.getItem(LS_OUTLINE_DOCK)).toBe('right');
+    expect($('toast').textContent).toBe('设置没能保存，重启后可能恢复');
+
+    // 失败之后下一次保存仍可继续并更新缓存
+    saveSettings.mockClear();
+    runPalette(app, '大纲停靠到右侧');
+    await flush();
+    expect(saveSettings).toHaveBeenCalledWith({ outlineDock: 'right' });
+    await flush();
+    expect(localStorage.getItem(LS_OUTLINE_DOCK)).toBe('right');
+  });
+
+  it('连续保存先成功后失败：每次成功都同步已确认方向与启动缓存，最终缓存为最后一次真正成功写入', async () => {
+    const { app, saveSettings } = await boot(
+      { outlineDock: 'left', sidebar: true, sidebarPane: 'outline', sidebarWidth: 248 },
+      { layout: { workspaceWidth: 1366, sidebarWidth: 248 } },
+    );
+    await flush();
+    saveSettings.mockClear();
+    const order: string[] = [];
+    let resolveRight!: () => void;
+    let rejectLeft!: (err: Error) => void;
+    saveSettings.mockImplementation((patch: Record<string, unknown>) => {
+      if (!('outlineDock' in patch)) return Promise.resolve();
+      const dir = String(patch.outlineDock);
+      order.push(dir);
+      if (dir === 'right') return new Promise<void>((resolve) => { resolveRight = resolve; });
+      return new Promise<void>((_, reject) => { rejectLeft = reject; });
+    });
+
+    // 初始 left → 点 right（延迟成功）→ 立刻点 left（延迟失败）
+    runPalette(app, '大纲停靠到右侧');
+    runPalette(app, '大纲收回左侧');
+    await flush();
+    expect(order).toEqual(['right']);
+    expect(localStorage.getItem(LS_OUTLINE_DOCK)).toBe('left');
+
+    resolveRight();
+    await flush();
+    expect(order).toEqual(['right', 'left']);
+    // 第一笔成功后立即同步启动缓存，不因后面还有请求排队而跳过
+    expect(localStorage.getItem(LS_OUTLINE_DOCK)).toBe('right');
+
+    rejectLeft(new Error('磁盘已满'));
+    await flush();
+    // 第二笔失败：真实生效的仍是 right，启动缓存保持 right，并弹出保存失败提示
+    expect(localStorage.getItem(LS_OUTLINE_DOCK)).toBe('right');
+    expect($('toast').textContent).toBe('设置没能保存，重启后可能恢复');
+  });
+
+  it('快速右、左、右连续切换后立即关窗：按顺序提交方向补丁，全部写完后才关闭窗口', async () => {
+    const { app, saveSettings, destroy, requestClose } = await boot(
+      { sidebar: true, sidebarPane: 'outline', sidebarWidth: 248 },
+      { desktop: true, startupFiles: ['/notes/a.md'], layout: { workspaceWidth: 1366, sidebarWidth: 248 } },
+    );
+    expect($('tabbar').textContent).toContain('a.md');
+    const order: string[] = [];
+    saveSettings.mockImplementation(async (patch: Record<string, unknown>) => {
+      if ('outlineDock' in patch) order.push(`set:${patch.outlineDock}`);
+    });
+    destroy.mockImplementation(async () => { order.push('destroy'); });
+    runPalette(app, '大纲停靠到右侧');
+    runPalette(app, '大纲收回左侧');
+    runPalette(app, '大纲停靠到右侧');
+    await requestClose();
+    await flush(20);
+    expect(destroy).toHaveBeenCalledOnce();
+    expect(order).toEqual(['set:right', 'set:left', 'set:right', 'destroy']);
+    expect(localStorage.getItem(LS_OUTLINE_DOCK)).toBe('right');
+    expect(localStorage.getItem(LS_SIDEBAR_WIDTH)).toBe('248');
+  });
+
+  it('右停靠时 Ctrl+Shift+F 临时展开左栏搜索：右栏与偏好保留，不污染 boot-sidebar 缓存', async () => {
+    const { saveSettings } = await boot(
+      { outlineDock: 'right', sidebar: false, sidebarPane: 'files', sidebarWidth: 248 },
+      { layout: { workspaceWidth: 1366, sidebarWidth: 248 } },
+    );
+    expect(localStorage.getItem(LS_SIDEBAR)).toBe('0');
+    expect(localStorage.getItem(LS_OUTLINE_DOCK)).toBe('right');
+    expect($('outline-dock').classList.contains('hidden')).toBe(false);
+    expect($('outline-list').parentElement).toBe($('outline-dock'));
+    saveSettings.mockClear();
+    window.dispatchEvent(new KeyboardEvent('keydown', { key: 'F', ctrlKey: true, shiftKey: true }));
+    await flush();
+    expect($('sidebar').classList.contains('hidden')).toBe(false);
+    expect($('pane-search').classList.contains('hidden')).toBe(false);
+    expect(document.querySelector('.stab.active')?.getAttribute('data-pane')).toBe('search');
+    expect(document.activeElement).toBe($('ws-search-input'));
+    expect($('outline-dock').classList.contains('hidden')).toBe(false);
+    expect($('outline-list').parentElement).toBe($('outline-dock'));
+    expect(localStorage.getItem(LS_SIDEBAR)).toBe('0');
+    expect(localStorage.getItem(LS_OUTLINE_DOCK)).toBe('right');
+    expect(saveSettings).not.toHaveBeenCalled();
+  });
+
+  it('拖动左栏跨过临界宽度立即切换右栏位置：途中不写缓存，松手保存成功后才更新宽度缓存', async () => {
+    setViewportWidth(1366);
+    const { saveSettings } = await boot(
+      { outlineDock: 'right', sidebar: true, sidebarPane: 'outline', sidebarWidth: 248 },
+      { layout: { workspaceWidth: 1366 } },
+    );
+    expect(localStorage.getItem(LS_SIDEBAR_WIDTH)).toBe('248');
+    expect($('outline-list').parentElement).toBe($('outline-dock'));
+    saveSettings.mockClear();
+    const handle = $('sidebar-resizer');
+    const drag = (from: number, to: number) => {
+      handle.dispatchEvent(new MouseEvent('mousedown', { button: 0, clientX: from, bubbles: true }));
+      window.dispatchEvent(new MouseEvent('mousemove', { clientX: to, bubbles: true }));
+    };
+    drag(500, 650); // 248 + 150 = 398：1366 - 398 - 208 = 760，恰好仍可停靠
+    await flush();
+    expect($('outline-list').parentElement).toBe($('outline-dock'));
+    expect(document.documentElement.style.getPropertyValue('--sidebar-width')).toBe('398px');
+    expect(localStorage.getItem(LS_SIDEBAR_WIDTH)).toBe('248');
+    expect(saveSettings).not.toHaveBeenCalled();
+
+    window.dispatchEvent(new MouseEvent('mousemove', { clientX: 651, bubbles: true })); // 399：759，回左
+    await flush();
+    expect($('outline-dock').classList.contains('hidden')).toBe(true);
+    expect($('pane-outline').classList.contains('hidden')).toBe(false);
+    expect($('outline-list').parentElement?.id).toBe('pane-outline');
+    expect(document.querySelector('.stab.active')?.getAttribute('data-pane')).toBe('outline');
+    expect(localStorage.getItem(LS_SIDEBAR_WIDTH)).toBe('248');
+    expect(saveSettings).not.toHaveBeenCalled();
+
+    window.dispatchEvent(new MouseEvent('mouseup', { bubbles: true }));
+    await flush();
+    expect(saveSettings).toHaveBeenCalledWith({ sidebarWidth: 399 });
+    expect(localStorage.getItem(LS_SIDEBAR_WIDTH)).toBe('399');
+
+    // 往窄拖回 397：立刻恢复右侧大纲
+    drag(700, 698);
+    await flush();
+    expect($('outline-list').parentElement).toBe($('outline-dock'));
+    expect($('outline-dock').classList.contains('hidden')).toBe(false);
+    window.dispatchEvent(new MouseEvent('mouseup', { bubbles: true }));
+    await flush();
+    expect(saveSettings).toHaveBeenLastCalledWith({ sidebarWidth: 397 });
+    expect(localStorage.getItem(LS_SIDEBAR_WIDTH)).toBe('397');
   });
 });
 

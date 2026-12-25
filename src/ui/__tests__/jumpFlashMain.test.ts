@@ -17,6 +17,12 @@ beforeEach(() => {
   vi.stubGlobal('ResizeObserver', class { observe() {} disconnect() {} });
   vi.stubGlobal('requestAnimationFrame', () => 0);
   vi.spyOn(HTMLCanvasElement.prototype, 'getContext').mockReturnValue(null);
+  if (typeof Range.prototype.getClientRects !== 'function') Range.prototype.getClientRects = () => [] as unknown as DOMRectList;
+  if (typeof Range.prototype.getBoundingClientRect !== 'function') {
+    Range.prototype.getBoundingClientRect = () => ({
+      top: 0, left: 0, bottom: 0, right: 0, width: 0, height: 0, x: 0, y: 0, toJSON: () => ({}),
+    }) as DOMRect;
+  }
   for (const target of [window as EventTarget, document as EventTarget]) {
     const add = target.addEventListener.bind(target);
     vi.spyOn(target, 'addEventListener').mockImplementation((type, listener, options) => {
@@ -36,30 +42,56 @@ afterEach(() => {
   vi.resetModules();
 });
 
-async function boot(markdown: string, settings: AppSettings = {}) {
+const layoutRect = (width: number) => ({
+  left: 0, top: 0, right: width, bottom: 800, width, height: 800, x: 0, y: 0, toJSON: () => ({}),
+}) as DOMRect;
+const cssSidebarWidth = () => parseFloat(document.documentElement.style.getPropertyValue('--sidebar-width')) || 248;
+
+async function boot(markdown: string, settings: AppSettings = {}, layout?: { workspaceWidth: number; sidebarWidth?: number }) {
   const media = Object.assign(new EventTarget(), { matches: false });
   vi.stubGlobal('matchMedia', () => media);
+  const layoutState = layout ? { workspaceWidth: layout.workspaceWidth, sidebarWidth: layout.sidebarWidth } : null;
+  if (layoutState) {
+    $('workspace').getBoundingClientRect = () => layoutRect(layoutState.workspaceWidth);
+    $('sidebar').getBoundingClientRect = () => layoutRect(layoutState.sidebarWidth ?? cssSidebarWidth());
+  }
   const runtime = await import('../../services/bridge');
   const { bridge } = runtime;
   const prefs = { autoSave: false, autoCheckUpdate: false, ...settings };
   vi.spyOn(bridge, 'settingsGet').mockResolvedValue(prefs);
   vi.spyOn(bridge, 'settingsSet').mockResolvedValue(undefined);
   vi.spyOn(bridge, 'consumeStartupFiles').mockResolvedValue(['/a.md']);
-  vi.spyOn(bridge, 'readTextFile').mockResolvedValue({ path: '/a.md', name: 'a.md', content: markdown, eol: 'LF', encoding: 'utf8', fingerprint: 'a' });
+  const readTextFile = vi.spyOn(bridge, 'readTextFile').mockResolvedValue({ path: '/a.md', name: 'a.md', content: markdown, eol: 'LF', encoding: 'utf8', fingerprint: 'a' });
   vi.spyOn(bridge, 'writeTextFile').mockResolvedValue({ fingerprint: 'b', snapshotStatus: 'saved' });
   vi.spyOn(bridge, 'draftList').mockResolvedValue([]);
   vi.spyOn(bridge, 'draftSave').mockResolvedValue(undefined);
   vi.spyOn(bridge, 'draftClear').mockResolvedValue(undefined);
   vi.spyOn(bridge, 'themesList').mockResolvedValue([]);
-  const win = window as unknown as { __blueV1?: { editor: ReturnType<typeof createBlueEditor> } };
+  const win = window as unknown as {
+    __blueV1?: {
+      editor: ReturnType<typeof createBlueEditor>;
+      openCmdPalette: (q?: string) => void;
+      applySidebarWidth: (px: number, persist?: boolean) => void;
+      openFileByPath: (path: string) => Promise<unknown>;
+    };
+  };
   delete win.__blueV1;
   await import('../../main');
   await vi.waitFor(() => expect(win.__blueV1).toBeTruthy());
   const host = win.__blueV1!.editor;
+  const app = win.__blueV1!;
   host.editor.view.setProps({ handleScrollToSelection: () => true });
   cleanup.push(() => host.destroy());
+  const setLayout = async (next: { workspaceWidth?: number; sidebarWidth?: number }) => {
+    if (!layoutState) throw new Error('本次启动未启用布局模拟');
+    if (next.workspaceWidth !== undefined) layoutState.workspaceWidth = next.workspaceWidth;
+    if (next.sidebarWidth !== undefined) layoutState.sidebarWidth = next.sidebarWidth;
+    window.dispatchEvent(new Event('resize'));
+    await Promise.resolve();
+    await Promise.resolve();
+  };
   vi.useFakeTimers();
-  return { host, editor: host.editor };
+  return { host, editor: host.editor, app, bridge, readTextFile, setLayout };
 }
 
 const MD = '# First\n\n## Second\n\n## Third\n';
@@ -642,5 +674,342 @@ describe('左富文本右源码分屏：右栏组字结束后大纲与快照依�
     expect(editor.state.selection.from).toBe(34);
     expect(richFlash(editor)).toEqual(['Same']);
     expect(editor.view.dom.querySelector('.jump-flash')?.nextElementSibling?.textContent).toBe('CCC');
+  });
+});
+
+describe('右侧大纲停靠：唯一列表、滚动保持、隐藏后重绘与高亮清理', () => {
+  const parentId = () => $('outline-list').parentElement?.id ?? '';
+  const flush = async () => { await Promise.resolve(); await Promise.resolve(); };
+  const clickTabByTitle = (title: string) => {
+    const tab = [...document.querySelectorAll<HTMLElement>('.tab-item')]
+      .find(item => item.querySelector('.tab-title')?.textContent === title);
+    expect(tab, title).toBeTruthy();
+    tab!.click();
+  };
+  /**
+   * 模拟真实浏览器布局行为：列表隐藏（祖先 .hidden）、沉浸隐藏或脱离文档时，
+   * scrollTop 读出来是 0，并且重新显示后原位置已丢失。
+   */
+  const simulateHiddenScrollReset = (ul: HTMLElement) => {
+    let stored = 0;
+    const hidden = () => !ul.isConnected || !!ul.closest('.hidden') || document.body.classList.contains('immersive-mode');
+    Object.defineProperty(ul, 'scrollTop', {
+      configurable: true,
+      get() { if (hidden()) { stored = 0; return 0; } return stored; },
+      set(value: number) { stored = Number(value) || 0; },
+    });
+  };
+
+  it('左右宿主之间移动保持同一 ul 与现有 li、只保留一份列表，并保留滚动位置', async () => {
+    await boot(MD, { sidebarPane: 'outline', sidebarWidth: 248 }, { workspaceWidth: 1366 });
+    expect(parentId()).toBe('pane-outline');
+    const ul = $('outline-list');
+    ul.scrollTop = 120;
+    const items = outlineItems();
+    $('btn-outline-right').click();
+    await flush();
+    expect(parentId()).toBe('outline-dock');
+    expect(document.querySelectorAll('#outline-list')).toHaveLength(1);
+    expect($('outline-list')).toBe(ul);
+    expect(outlineItems()).toEqual(items);
+    expect(ul.scrollTop).toBe(120);
+
+    $('btn-outline-left').click();
+    await flush();
+    expect(parentId()).toBe('pane-outline');
+    expect($('outline-list')).toBe(ul);
+    expect(outlineItems()).toEqual(items);
+    expect(ul.scrollTop).toBe(120);
+
+    $('btn-outline-right').click();
+    await flush();
+    expect(parentId()).toBe('outline-dock');
+    expect(document.querySelectorAll('#outline-list')).toHaveLength(1);
+    expect(outlineItems()).toEqual(items);
+  });
+
+  it('隐藏时改稿，重新显示当场重绘新标题并恢复滚动位置，新项照常跳转', async () => {
+    const { editor } = await boot(MD, { sidebarPane: 'outline', sidebarWidth: 248 });
+    const ul = $('outline-list');
+    ul.scrollTop = 88;
+    $('btn-sidebar').click();
+    expect($('sidebar').classList.contains('hidden')).toBe(true);
+    editor.view.dispatch(editor.state.tr.insert(0, editor.schema.nodes.heading.create({ level: 2 }, editor.schema.text('Inserted'))));
+    await tick(260);
+    // 隐藏期间防抖已过但仍不重绘旧稿
+    expect(outlineItems().map(li => li.textContent)).toEqual(['First', 'Second', 'Third']);
+    $('btn-sidebar').click();
+    expect($('sidebar').classList.contains('hidden')).toBe(false);
+    expect(outlineItems().map(li => li.textContent)).toEqual(['Inserted', 'First', 'Second', 'Third']);
+    expect(ul.scrollTop).toBe(88);
+    expect($('outline-list')).toBe(ul);
+    outlineItems().find(li => li.textContent === 'Second')!.click();
+    expect(richFlash(editor)).toEqual(['Second']);
+  });
+
+  it('沉浸隐藏右栏时不回读 0，退出 F11 当帧重绘并恢复滚动位置，进入时清掉旧高亮', async () => {
+    const { editor } = await boot(MD, { outlineDock: 'right', sidebarPane: 'files', sidebarWidth: 248 }, { workspaceWidth: 1366 });
+    expect(parentId()).toBe('outline-dock');
+    const ul = $('outline-list');
+    outlineItems()[1].click();
+    expect(richFlash(editor)).toEqual(['Second']);
+    ul.scrollTop = 64;
+    window.dispatchEvent(new KeyboardEvent('keydown', { key: 'F11' }));
+    expect(document.body.classList.contains('immersive-mode')).toBe(true);
+    expect($('outline-dock').classList.contains('hidden')).toBe(true);
+    expect(richFlash(editor)).toEqual([]);
+    // 沉浸中编辑（大纲隐藏期间）
+    editor.view.dispatch(editor.state.tr.insert(0, editor.schema.nodes.heading.create({ level: 2 }, editor.schema.text('Imm'))));
+    window.dispatchEvent(new KeyboardEvent('keydown', { key: 'F11' }));
+    expect(document.body.classList.contains('immersive-mode')).toBe(false);
+    expect($('outline-dock').classList.contains('hidden')).toBe(false);
+    expect(outlineItems().map(li => li.textContent)).toEqual(['Imm', 'First', 'Second', 'Third']);
+    expect(ul.scrollTop).toBe(64);
+    outlineItems().find(li => li.textContent === 'Third')!.click();
+    expect(richFlash(editor)).toEqual(['Third']);
+  });
+
+  it('隐藏时 scrollTop 真的归 0：右栏进出 F11 仍恢复 555，沉浸中新增标题退出后出现且位置保持', async () => {
+    const { editor } = await boot(MD, { outlineDock: 'right', sidebarPane: 'files', sidebarWidth: 248 }, { workspaceWidth: 1366 });
+    expect(parentId()).toBe('outline-dock');
+    const ul = $('outline-list');
+    simulateHiddenScrollReset(ul);
+    ul.scrollTop = 555;
+    window.dispatchEvent(new KeyboardEvent('keydown', { key: 'F11' }));
+    expect(document.body.classList.contains('immersive-mode')).toBe(true);
+    expect($('outline-dock').classList.contains('hidden')).toBe(true);
+    expect(ul.scrollTop).toBe(0); // 真实浏览器隐藏节点读 0
+    editor.view.dispatch(editor.state.tr.insert(0, editor.schema.nodes.heading.create({ level: 2 }, editor.schema.text('新增'))));
+    window.dispatchEvent(new KeyboardEvent('keydown', { key: 'F11' }));
+    expect(document.body.classList.contains('immersive-mode')).toBe(false);
+    expect($('outline-dock').classList.contains('hidden')).toBe(false);
+    expect(outlineItems().map(li => li.textContent)).toEqual(['新增', 'First', 'Second', 'Third']);
+    expect(ul.scrollTop).toBe(555);
+    // 再进出一次仍保持
+    window.dispatchEvent(new KeyboardEvent('keydown', { key: 'F11' }));
+    expect(ul.scrollTop).toBe(0);
+    window.dispatchEvent(new KeyboardEvent('keydown', { key: 'F11' }));
+    expect(ul.scrollTop).toBe(555);
+    outlineItems().find(li => li.textContent === 'Third')!.click();
+    expect(richFlash(editor)).toEqual(['Third']);
+  });
+
+  it('隐藏时 scrollTop 真的归 0：左栏大纲收起再展开仍恢复 555', async () => {
+    await boot(MD, { sidebarPane: 'outline', sidebarWidth: 248 });
+    expect(parentId()).toBe('pane-outline');
+    const ul = $('outline-list');
+    simulateHiddenScrollReset(ul);
+    ul.scrollTop = 555;
+    $('btn-sidebar').click();
+    expect($('sidebar').classList.contains('hidden')).toBe(true);
+    expect(ul.scrollTop).toBe(0);
+    $('btn-sidebar').click();
+    expect($('sidebar').classList.contains('hidden')).toBe(false);
+    expect(parentId()).toBe('pane-outline');
+    expect(outlineItems().map(li => li.textContent)).toEqual(['First', 'Second', 'Third']);
+    expect(ul.scrollTop).toBe(555);
+  });
+
+  it('隐藏时 scrollTop 真的归 0：1100 宽收起左栏触发自动右停靠仍保持 555，展开左栏自动回左也不丢', async () => {
+    const { setLayout } = await boot(
+      MD,
+      { outlineDock: 'right', sidebarPane: 'outline', sidebarWidth: 248 },
+      { workspaceWidth: 1366 },
+    );
+    expect(parentId()).toBe('outline-dock');
+    const ul = $('outline-list');
+    simulateHiddenScrollReset(ul);
+    await setLayout({ workspaceWidth: 1100 });
+    expect(parentId()).toBe('pane-outline');
+    expect($('pane-outline').classList.contains('hidden')).toBe(false);
+    ul.scrollTop = 555;
+    $('btn-sidebar').click();
+    expect($('sidebar').classList.contains('hidden')).toBe(true);
+    expect(parentId()).toBe('outline-dock');
+    expect($('outline-dock').classList.contains('hidden')).toBe(false);
+    expect(ul.scrollTop).toBe(555);
+    $('btn-sidebar').click();
+    expect($('sidebar').classList.contains('hidden')).toBe(false);
+    expect(parentId()).toBe('pane-outline');
+    expect(ul.scrollTop).toBe(555);
+  });
+
+  it('隐藏时 scrollTop 真的归 0：同一篇文稿富文本与源码切换保留 555，切换标签页才清零', async () => {
+    await boot(MD, { outlineDock: 'right', sidebarPane: 'files', sidebarWidth: 248 }, { workspaceWidth: 1366 });
+    expect(parentId()).toBe('outline-dock');
+    const ul = $('outline-list');
+    simulateHiddenScrollReset(ul);
+    ul.scrollTop = 555;
+    $('btn-source').click();
+    expect($('source-editor').classList.contains('hidden')).toBe(false);
+    expect(parentId()).toBe('outline-dock');
+    expect(outlineItems().map(li => li.textContent)).toEqual(['First', 'Second', 'Third']);
+    expect(ul.scrollTop).toBe(555);
+    $('btn-source').click();
+    expect($('wysiwyg-scroll').classList.contains('hidden')).toBe(false);
+    expect(outlineItems().map(li => li.textContent)).toEqual(['First', 'Second', 'Third']);
+    expect(ul.scrollTop).toBe(555);
+    // 切换标签页才丢弃旧位置：新稿与切回原稿都从 0 开始
+    $('btn-new-tab').click();
+    expect(outlineItems().map(li => li.textContent)).toEqual(['当前文档暂无标题']);
+    expect(ul.scrollTop).toBe(0);
+    clickTabByTitle('a.md');
+    await tick(30);
+    expect(outlineItems().map(li => li.textContent)).toEqual(['First', 'Second', 'Third']);
+    expect(ul.scrollTop).toBe(0);
+  });
+
+  it('源码分屏出现色带后要求停靠、收回与关闭分屏都会清除旧色带和预览色块，再次跳转照常点亮', async () => {
+    await boot(MD, { sidebarPane: 'outline', sidebarWidth: 248 }, { workspaceWidth: 1366 });
+    $('btn-source').click();
+    $('btn-split').click();
+    revealSourceBand();
+    outlineItems()[1].click();
+    expect(bandCount()).toBe(1);
+    expect(previewFlash()).toEqual(['Second']);
+
+    // 分屏中要求停靠右侧：塞不下暂留左侧，但旧色带与预览色块同步清掉
+    $('btn-outline-right').click();
+    await flush();
+    expect(bandCount()).toBe(0);
+    expect(previewFlash()).toEqual([]);
+    expect(document.querySelectorAll('.jump-flash')).toHaveLength(0);
+    outlineItems()[1].click();
+    expect(bandCount()).toBe(1);
+    expect(previewFlash()).toEqual(['Second']);
+
+    // 关闭分屏后自动出现右栏；重置分屏与移动宿主都清理旧高亮，列表仍是同一份
+    $('btn-split').click();
+    await flush();
+    expect($('split-pane').classList.contains('hidden')).toBe(true);
+    expect(parentId()).toBe('outline-dock');
+    expect(document.querySelectorAll('#outline-list')).toHaveLength(1);
+    expect(bandCount()).toBe(0);
+    expect(previewFlash()).toEqual([]);
+    expect(document.querySelectorAll('.jump-flash')).toHaveLength(0);
+    outlineItems()[1].click();
+    expect(bandCount()).toBe(1);
+
+    // 收回左侧时清掉源码色带，再次点击照常点亮
+    $('btn-outline-left').click();
+    await flush();
+    expect(parentId()).toBe('pane-outline');
+    expect(bandCount()).toBe(0);
+    outlineItems()[1].click();
+    expect(bandCount()).toBe(1);
+  });
+
+  it('富文本标题高亮在拖宽左栏、开分屏、缩窗、收回与停靠时清掉，再次跳转照常点亮', async () => {
+    const { editor, app } = await boot(MD, { outlineDock: 'right', sidebarPane: 'outline', sidebarWidth: 248 }, { workspaceWidth: 1366 });
+    expect(parentId()).toBe('outline-dock');
+    outlineItems()[1].click();
+    expect(richFlash(editor)).toEqual(['Second']);
+
+    // 拖宽左栏越过临界：回到左侧显示大纲，旧标题装饰被清掉
+    app.applySidebarWidth(399, false);
+    await flush();
+    expect(richFlash(editor)).toEqual([]);
+    expect(parentId()).toBe('pane-outline');
+    expect($('pane-outline').classList.contains('hidden')).toBe(false);
+    app.applySidebarWidth(248, false);
+    await flush();
+    expect(parentId()).toBe('outline-dock');
+    outlineItems()[1].click();
+    expect(richFlash(editor)).toEqual(['Second']);
+
+    // 开分屏：右栏避让回左并清掉装饰
+    $('btn-split').click();
+    expect(richFlash(editor)).toEqual([]);
+    expect(parentId()).toBe('pane-outline');
+    outlineItems()[1].click();
+    expect(richFlash(editor)).toEqual(['Second']);
+    $('btn-split').click();
+    await flush();
+    expect(richFlash(editor)).toEqual([]);
+    expect(parentId()).toBe('outline-dock');
+    outlineItems()[1].click();
+    expect(richFlash(editor)).toEqual(['Second']);
+    // 收回左侧时也清掉装饰，左侧列表项再次跳转照常点亮
+    $('btn-outline-left').click();
+    await flush();
+    expect(richFlash(editor)).toEqual([]);
+    expect(parentId()).toBe('pane-outline');
+    outlineItems()[1].click();
+    expect(richFlash(editor)).toEqual(['Second']);
+  });
+
+  it('右停靠时缩窗 1215 与 1220 往返清掉旧高亮，新列表项照常点亮；收回左侧也清理', async () => {
+    const { editor, setLayout } = await boot(MD, { outlineDock: 'right', sidebarPane: 'outline', sidebarWidth: 248 }, { workspaceWidth: 1366 });
+    outlineItems()[1].click();
+    expect(richFlash(editor)).toEqual(['Second']);
+    await setLayout({ workspaceWidth: 1215 });
+    expect(richFlash(editor)).toEqual([]);
+    expect($('outline-dock').classList.contains('hidden')).toBe(true);
+    expect(parentId()).toBe('pane-outline');
+    outlineItems()[1].click();
+    expect(richFlash(editor)).toEqual(['Second']);
+    await setLayout({ workspaceWidth: 1220 });
+    expect(richFlash(editor)).toEqual([]);
+    expect($('outline-dock').classList.contains('hidden')).toBe(false);
+    expect(parentId()).toBe('outline-dock');
+    outlineItems()[1].click();
+    expect(richFlash(editor)).toEqual(['Second']);
+    $('btn-outline-left').click();
+    await Promise.resolve();
+    await Promise.resolve();
+    expect(richFlash(editor)).toEqual([]);
+    expect(parentId()).toBe('pane-outline');
+    outlineItems()[1].click();
+    expect(richFlash(editor)).toEqual(['Second']);
+  });
+
+  it('右停靠时切到 2MB 大文件显示暂停大纲并丢弃旧滚动位置，切回普通稿重新渲染', async () => {
+    await boot(MD, { outlineDock: 'right', sidebarPane: 'files', sidebarWidth: 248 }, { workspaceWidth: 1366 });
+    expect(outlineItems().map(li => li.textContent)).toEqual(['First', 'Second', 'Third']);
+    const ul = $('outline-list');
+    $('btn-new-tab').click();
+    expect(outlineItems().map(li => li.textContent)).toEqual(['当前文档暂无标题']);
+    expect(parentId()).toBe('outline-dock');
+    clickTabByTitle('a.md');
+    await tick(30);
+    expect(outlineItems().map(li => li.textContent)).toEqual(['First', 'Second', 'Third']);
+    ul.scrollTop = 50;
+    $('btn-source').click();
+    source().focus();
+    source().value = '# Big\n\n' + 'x'.repeat(2_000_000);
+    source().dispatchEvent(new InputEvent('input', { bubbles: true, inputType: 'insertText', data: '' }));
+    expect(outlineItems().map(li => li.textContent)).toEqual(['大文件已暂停大纲']);
+    expect(ul.scrollTop).toBe(0);
+    expect(parentId()).toBe('outline-dock');
+    clickTabByTitle('未命名.md');
+    await tick(30);
+    expect(outlineItems().map(li => li.textContent)).toEqual(['当前文档暂无标题']);
+    expect(parentId()).toBe('outline-dock');
+    clickTabByTitle('a.md');
+    await tick(30);
+    expect(outlineItems().map(li => li.textContent)).toEqual(['大文件已暂停大纲']);
+    expect(ul.scrollTop).toBe(0);
+  });
+
+  it('右停靠时富文本与源码切换仍按原快照语义处理过期同名项，点击新项照常跳转点亮', async () => {
+    const { editor } = await boot(SAME_MD, { outlineDock: 'right', sidebarPane: 'files', sidebarWidth: 248 }, { workspaceWidth: 1366 });
+    expect(outlineItems().map(li => li.textContent)).toEqual(['Same', 'Same']);
+    const oldItems = outlineItems();
+    setRichContent(editor, '<h2>Same</h2><p>AAA</p><h2>Same</h2><p>BBB</p><h2>Same</h2><p>CCC</p>');
+    const caret = editor.state.selection.from;
+    oldItems[0].click();
+    expect(outlineItems().map(li => li.textContent)).toEqual(['Same', 'Same', 'Same']);
+    expect(editor.state.selection.from).toBe(caret);
+    expect(richFlash(editor)).toEqual([]);
+    outlineItems()[2].click();
+    expect(richFlash(editor)).toEqual(['Same']);
+    expect(editor.view.dom.querySelector('.jump-flash')?.nextElementSibling?.textContent).toBe('CCC');
+    // 切到源码：列表按当前 Markdown 新快照，点击第二项高亮对应源码行
+    revealSourceBand();
+    $('btn-source').click();
+    expect(outlineItems().map(li => li.textContent)).toEqual(['Same', 'Same', 'Same']);
+    outlineItems()[1].click();
+    expect(bandCount()).toBe(1);
+    expect(source().value.slice(source().selectionStart, source().selectionStart + '## Same\n\nBBB'.length)).toBe('## Same\n\nBBB');
   });
 });

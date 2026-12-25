@@ -9,7 +9,7 @@ import { bridge, isMac, wasSettingsLoadFailed, type AppSettings } from '../servi
 import { SKINS, getSkinMeta } from '../styles/skins';
 import { $ } from './dom';
 import { hitIndexForLine } from './tabSafety';
-import type { SidebarPane, SidebarOptions } from './sidebarState';
+import { normalizeOutlineDock, type OutlineDock, type SidebarPane, type SidebarOptions } from './sidebarState';
 import { closeTreeContextMenu, closeWorkspaceDir, getWorkspaceFilesFlat, hasWorkspaceDir } from './fileTree';
 import { openHelpDialog } from './helpDialog';
 import { openHistoryDialog } from './historyDialog';
@@ -51,6 +51,8 @@ export interface FindCmdDeps {
   getSettings: () => AppSettings;
   showToast: (msg: string) => void;
   toggleSidebar: (force?: boolean, persist?: boolean) => void;
+  /** 把大纲停靠到左侧或右侧；只在执行对应命令时读取，渲染命令列表时不调用 */
+  setOutlineDock?: (target: OutlineDock) => void;
   /** byUser 标记用户主动切页（包括不写入偏好的入口），后台恢复收尾不得再改回旧页签 */
   switchSidebarPane: (pane: SidebarPane, opts?: SidebarOptions & { byUser?: boolean }) => void;
   toggleSplitPane: (force?: boolean) => void;
@@ -478,6 +480,13 @@ function collectCommands(): CmdEntry[] {
     { title: '切换源码视图', sub: '所见即所得 ↔ 纯净源码', kbd: 'Ctrl+/', run: () => d().toggleSourceMode() },
     { title: '切换沉浸模式', sub: '收起侧栏，居中写作', kbd: 'F11', run: d().toggleImmersive },
     { title: '大纲目录', sub: '按章节或段落跳转', kbd: 'Ctrl+J', run: d().togglePeek },
+    {
+      title: normalizeOutlineDock(settings.outlineDock) === 'right' ? '大纲收回左侧' : '大纲停靠到右侧',
+      sub: normalizeOutlineDock(settings.outlineDock) === 'right'
+        ? '移回左侧栏并显示大纲，空间不够时也会取消自动停靠'
+        : '把大纲移到正文右边，一边看文件或搜索一边看章节',
+      run: () => d().setOutlineDock?.(normalizeOutlineDock(settings.outlineDock) === 'right' ? 'left' : 'right'),
+    },
     { title: '沉浸背景：晨雾', sub: '让两侧的柔光融入纸面', run: () => d().setImmersiveWing('mist') },
     { title: '沉浸背景：书案', sub: '让纸张边缘落下一层浅影', run: () => d().setImmersiveWing('desk') },
     { title: '重置分屏为左右等宽', sub: '也可以双击分屏中线', run: d().resetSplitRatio },

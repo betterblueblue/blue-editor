@@ -82,12 +82,12 @@
           </div>
         </div>
         <div class="sidebar-tabs" role="tablist" aria-label="侧栏内容">
-          <button type="button" class="stab active" data-pane="files" role="tab" aria-selected="true">文件</button>
-          <button type="button" class="stab" data-pane="outline" role="tab" aria-selected="false">大纲</button>
-          <button type="button" class="stab" data-pane="search" role="tab" aria-selected="false">搜索</button>
+          <button type="button" id="tab-files" class="stab active" data-pane="files" role="tab" aria-selected="true" aria-controls="pane-files" tabindex="0">文件</button>
+          <button type="button" id="tab-outline" class="stab" data-pane="outline" role="tab" aria-selected="false" aria-controls="pane-outline" tabindex="-1">大纲</button>
+          <button type="button" id="tab-search" class="stab" data-pane="search" role="tab" aria-selected="false" aria-controls="pane-search" tabindex="-1">搜索</button>
         </div>
 
-        <section id="pane-files" class="spane">
+        <section id="pane-files" class="spane" role="tabpanel" aria-labelledby="tab-files">
           <div class="pane-actions">
             <button id="btn-open-file" type="button" class="mini-btn" title="打开文件 (Ctrl+O)">打开</button>
             <button id="btn-new-file" type="button" class="mini-btn" title="在当前目录新建文档">新建</button>
@@ -98,11 +98,14 @@
           <ul id="file-tree" class="tree-list"></ul>
         </section>
 
-        <section id="pane-outline" class="spane hidden">
-          <ul id="outline-list" class="outline-list"></ul>
+        <section id="pane-outline" class="spane hidden" role="tabpanel" aria-labelledby="tab-outline">
+          <div class="outline-head">
+            <button type="button" id="btn-outline-right">停靠右侧</button>
+          </div>
+          <ul id="outline-list" class="outline-list" aria-label="文档大纲"></ul>
         </section>
 
-        <section id="pane-search" class="spane hidden">
+        <section id="pane-search" class="spane hidden" role="tabpanel" aria-labelledby="tab-search">
           <div class="search-box">
             <input id="ws-search-input" type="search" placeholder="搜索此文件夹，按回车确认" aria-label="全文件夹搜索">
             <div id="ws-search-meta" class="search-meta">输入关键词检索整个目录</div>
@@ -179,6 +182,14 @@
           </div>
         </div>
       </main>
+
+      <!-- 右侧大纲栏：仅当偏好为右侧且空间足够时显示，与舞台平级 -->
+      <aside id="outline-dock" class="hidden" tabindex="-1" aria-labelledby="outline-dock-title" inert>
+        <div class="outline-head">
+          <h2 id="outline-dock-title">大纲</h2>
+          <button type="button" id="btn-outline-left">收回左侧</button>
+        </div>
+      </aside>
     </div>
 
     <!-- 底部极简写作状态栏 -->

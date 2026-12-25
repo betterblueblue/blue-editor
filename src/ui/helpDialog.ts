@@ -26,7 +26,8 @@ export interface HelpDialogDeps {
   openPublishDialog: (tab: PublishTab) => void;
   openSettingsDialog: (tab?: 'appearance' | 'writing' | 'about') => Promise<void>;
   createTab: () => void;
-  switchSidebarPane: (pane: SidebarPane, opts?: SidebarOptions) => void;
+  /** byUser 标记用户主动切页（包括不写入偏好的入口），后台恢复收尾不得再改回旧页签 */
+  switchSidebarPane: (pane: SidebarPane, opts?: SidebarOptions & { byUser?: boolean }) => void;
   openCmdPalette: (query?: string) => void;
   openHistoryDialog: () => void;
   openUpdateDialog: (force?: boolean) => Promise<void>;
@@ -71,13 +72,13 @@ const HELP_GROUPS: Record<HelpGroup, HelpCard[]> = {
     { icon: 'search', name: '页内查找替换', desc: '在当前文档里查找关键词，逐个或全部替换为新词。', kbd: 'Ctrl+F', try: () => { closeHelp(); d().openFindBar(); }, tryLabel: '试一下' },
   ],
   focus: [
-    { icon: 'layout', name: '沉浸模式', desc: '暂时收起侧栏，保留原来的行宽和分屏。宽屏单栏时，在「写作偏好」里选晨雾或书案。专注和打字机可单独开关。', kbd: 'F11', try: () => { closeHelp(); d().toggleImmersive(); } },
+    { icon: 'layout', name: '沉浸模式', desc: '暂时收起两侧栏，保留行宽和分屏。宽屏单栏时，在「写作偏好」里选晨雾或书案。专注和打字机可单独开关。', kbd: 'F11', try: () => { closeHelp(); d().toggleImmersive(); } },
     { icon: 'file', name: '大纲目录', desc: '按 Ctrl+J（Mac 用 ⌘J）打开目录。用 ↑ ↓ 选章节或段落，按 Enter 跳转，按 Esc 关闭。', kbd: 'Ctrl+J', try: () => { closeHelp(); d().togglePeek(); } },
     { icon: 'focus', name: '专注模式', desc: '只高亮你正在写的那一段，其余内容柔化淡出，连续打字时顶底栏自动调暗，减少干扰。', try: () => { closeHelp(); d().setFocusMode(!d().isFocusMode()); }, tryLabel: '试一下' },
     { icon: 'typewriter', name: '打字机模式', desc: '打字时光标所在行始终保持在屏幕中央并轻度高亮，写长文不用低头盯着屏幕最底边。', try: () => { closeHelp(); d().setTypewriterMode(!d().isTypewriterMode()); }, tryLabel: '试一下' },
     { icon: 'typography', name: '自由缩放字号', desc: '按住 Ctrl/⌘ 滚轮，或按 Ctrl/⌘+= / Ctrl/⌘+- 调节正文字号，Ctrl/⌘+0 恢复默认 15.5。正文内可调 11～32 像素；设置中心字号滑块为 12～28 像素（步进 0.5）。', kbd: 'Ctrl+滚轮', try: () => { closeHelp(); d().stepEditorFontSize(1); }, tryLabel: '放大试试' },
     { icon: 'check', name: '中文排版管家', desc: '一键自动修正中英文空格与标点（如「中文English」→「中文 English」），支持 Ctrl+Z 整批撤回。', kbd: 'Ctrl+Shift+T', try: () => { closeHelp(); d().runCnTypography(); }, tryLabel: '试一下' },
-    { icon: 'sidebar', name: '侧栏 / 大纲', desc: '左侧文件树浏览与管理本地笔记，大纲页按标题快速跳转到文档任意位置。', kbd: 'Ctrl+B', try: () => { closeHelp(); d().toggleSidebar(); }, tryLabel: '打开' },
+    { icon: 'sidebar', name: '侧栏 / 大纲', desc: '左侧文件树浏览与管理本地笔记，大纲页按标题快速跳转到文档任意位置。在大纲页点「停靠右侧」，可以一边看文件一边看章节。点「收回左侧」移回来。富文本正文外按 Ctrl/⌘+B 只切换左栏。', kbd: 'Ctrl+B', try: () => { closeHelp(); d().toggleSidebar(); }, tryLabel: '切换左栏' },
     { icon: 'layout', name: '侧栏与写作偏好', desc: '拖动侧栏右缘调宽，双击复位。底栏「写作偏好」可调版心：紧凑 680、适中 780、宽敞 1080 像素，也能在 560～1600 像素之间自定义（步进 20）或铺满全宽。', try: () => { closeHelp(); d().toggleEditorFullWidth(); }, tryLabel: '试全宽' },
   ],
   publish: [
@@ -92,7 +93,7 @@ const HELP_GROUPS: Record<HelpGroup, HelpCard[]> = {
     { icon: 'code', name: '自定义 CSS 主题', desc: '把 .css 放进本机 themes 目录，或直接在设置中心插入代码片段微调外观；写坏了可用命令面板一键重置。', try: () => { closeHelp(); void d().openSettingsDialog('appearance'); }, tryLabel: '去设置' },
     { icon: 'refresh', name: 'CSS 急救重置', desc: '自定义 CSS 写坏导致界面不可用时，按 Windows Ctrl+Alt+Shift+0 或 macOS ⌘⌥⇧0，无需进设置即可清空外部主题与内联 CSS。', kbd: 'Ctrl+Alt+Shift+0' },
     { icon: 'filePlus', name: '多标签页', desc: '顶部可以同时打开多篇文档，点标签切换，标签上的小圆点表示有未保存修改。', kbd: 'Ctrl+N', try: () => { closeHelp(); d().createTab(); }, tryLabel: '新建' },
-    { icon: 'search', name: '搜索整个文件夹', desc: '输入关键词后按回车，点击结果就能跳到对应位置。', kbd: 'Ctrl+Shift+F', try: () => { closeHelp(); d().toggleSidebar(true, false); d().switchSidebarPane('search', { persist: false, autoFocus: true }); }, tryLabel: '试一下' },
+    { icon: 'search', name: '搜索整个文件夹', desc: '输入关键词后按回车，点击结果就能跳到对应位置。', kbd: 'Ctrl+Shift+F', try: () => { closeHelp(); d().toggleSidebar(true, false); d().switchSidebarPane('search', { persist: false, autoFocus: true, byUser: true }); }, tryLabel: '试一下' },
     { icon: 'command', name: '万能命令面板', desc: '所有功能都在这一个框里：输入命令名、文件名或皮肤名（支持实时预览），回车即可执行。', kbd: 'Ctrl+K / Ctrl+Shift+P', try: () => { closeHelp(); d().openCmdPalette(); }, tryLabel: '打开' },
     { icon: 'history', name: '版本时光机', desc: '写作时定期留档，手动保存和关闭时保留最新版本。可以对比改动、一键恢复，也能按 Ctrl+Z 撤回。', try: () => { closeHelp(); d().openHistoryDialog(); }, tryLabel: '打开' },
     { icon: 'palette', name: '6 套精品皮肤切换', desc: '青瓷 / 笺纸 / 刊物 / 深靛 / 玄石 / 松烟，支持右下角调色盘悬停预览、一键明暗切换与跟随系统深浅色。', kbd: 'Ctrl+Shift+D', try: () => { closeHelp(); d().openCmdPalette('皮肤'); }, tryLabel: '切皮肤' },

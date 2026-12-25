@@ -456,15 +456,31 @@ html.platform-windows.is-tauri .win-controls {
   flex: 1;
   display: flex;
   min-height: 0;
+  --outline-dock-width: 208px;
+  --outline-reserve: 0px;
 }
 
 #sidebar {
-  width: clamp(180px, var(--sidebar-width, 248px), 45vw);
+  width: clamp(180px, var(--sidebar-width, var(--boot-sidebar-width, 248px)), 45vw);
   flex-shrink: 0;
   display: flex;
   flex-direction: column;
   padding-inline: 7px 2px;
   user-select: none;
+}
+
+/* 右侧大纲栏：与舞台平级，固定 208px（含左分隔线与左右内边距），背景用桌面底色 */
+#outline-dock {
+  position: relative;
+  z-index: 6;
+  flex: 0 0 var(--outline-dock-width);
+  display: flex;
+  flex-direction: column;
+  min-inline-size: 0;
+  min-block-size: 0;
+  padding-inline: 6px;
+  background: var(--ui-desk);
+  border-left: 1px solid var(--ui-border);
 }
 
 /* 侧栏拖拽手柄：负边距叠在边框上，不额外占用布局宽度 */
@@ -511,6 +527,27 @@ html.boot-immersive #sidebar-resizer {
 html.boot-immersive #topbar,
 html.boot-immersive #statusbar {
   visibility: hidden;
+}
+
+@media screen {
+  /* 首帧右栏占位：只预留 208px 桌面底色，真实右栏节点始终从 .hidden 与 inert 开始 */
+  html.boot-outline-right:not(.boot-immersive) #workspace::after {
+    content: '';
+    flex: 0 0 var(--outline-dock-width);
+    background: var(--ui-desk);
+    border-left: 1px solid var(--ui-border);
+  }
+
+  /* 占位期间先隐藏左侧大纲页签与面板，避免闪出空按钮或旧页 */
+  html.boot-outline-right:not(.boot-immersive) #tab-outline,
+  html.boot-outline-right:not(.boot-immersive) #pane-outline {
+    display: none !important;
+  }
+
+  html.boot-immersive #outline-dock,
+  .immersive-mode #outline-dock {
+    display: none !important;
+  }
 }
 
 .workspace-head {
@@ -564,6 +601,86 @@ html.boot-immersive #statusbar {
   flex-direction: column;
 }
 
+/* 大纲无论停在左栏还是右栏，外层不滚动，固定栏头，只让唯一的 #outline-list 纵向滚动 */
+#pane-outline,
+#outline-dock {
+  overflow: clip;
+}
+
+/* 右栏容器自己接住鼠标点击焦点（tabindex="-1"），点栏头或空白处焦点不会掉回 BODY；整栏不画焦点外框，栏内按钮仍保留各自的 :focus-visible 焦点环 */
+#outline-dock:focus,
+#outline-dock:focus-visible {
+  outline: none;
+  box-shadow: none;
+}
+
+.outline-head {
+  flex: none;
+  display: flex;
+  align-items: center;
+  justify-content: flex-end;
+  gap: 6px;
+  min-height: 32px;
+  padding-inline: 10px 4px;
+  margin-top: 2px;
+}
+
+#outline-dock .outline-head {
+  justify-content: space-between;
+  padding-inline: 2px;
+}
+
+.outline-head h2 {
+  margin: 0;
+  min-width: 0;
+  font-family: var(--font-ui, var(--font-body));
+  font-size: 13.5px;
+  font-weight: 600;
+  line-height: 1.4;
+  color: var(--ui-heading);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.outline-head button {
+  flex: none;
+  min-height: 26px;
+  padding: 2px 7px;
+  border: 0;
+  border-radius: var(--ui-radius-sm);
+  background: transparent;
+  color: var(--ui-text2);
+  font-family: var(--font-ui, var(--font-body));
+  font-size: 12px;
+  line-height: 1.4;
+  white-space: nowrap;
+  cursor: pointer;
+  transition: background-color 120ms ease, color 120ms ease;
+}
+
+.outline-head button:hover {
+  background: var(--ui-hover);
+  color: var(--ui-text);
+}
+
+.outline-head button:active {
+  background: var(--ui-hover);
+  color: var(--ui-accent);
+}
+
+.outline-head button:focus-visible {
+  box-shadow: var(--focus-ring);
+}
+
+@media (forced-colors: active) {
+  .outline-head button:focus-visible {
+    outline: 2px solid CanvasText;
+    outline-offset: 2px;
+    box-shadow: none;
+  }
+}
+
 .pane-actions {
   display: flex;
   align-items: center;
@@ -602,6 +719,16 @@ html.boot-immersive #statusbar {
   margin: 0;
   padding: 6px;
   flex: 1;
+}
+
+#pane-outline .outline-list,
+#outline-dock .outline-list {
+  flex: 1 1 0;
+  min-height: 0;
+  min-width: 0;
+  overflow-y: auto;
+  overflow-x: hidden;
+  overscroll-behavior: contain;
 }
 
 :is(.tree-list, .outline-list, .search-list) li:where(:not(.empty-tip)) {
@@ -746,7 +873,7 @@ html.boot-immersive #statusbar {
   text-wrap: balance;
 }
 
-:is(.spane, #hist-diff) .empty-tip {
+:is(.spane, #outline-dock, #hist-diff) .empty-tip {
   margin: 8vh auto 0;
   max-width: 24em;
 }
@@ -786,7 +913,7 @@ html.boot-immersive #statusbar {
 }
 
 /* 线稿随主题强调色变化 */
-:is(.spane, #hist-diff) .empty-tip::before {
+:is(.spane, #outline-dock, #hist-diff) .empty-tip::before {
   content: '';
   display: block;
   margin: 0 auto 14px;
@@ -5124,7 +5251,7 @@ dialog::backdrop {
     margin-left: calc(-1 * var(--rail));
     background: var(--ui-sheet);
   }
-  .immersive-mode :is(#panes, #external-change-banner) { margin-inline: calc(var(--rail) / 2); }
+  .immersive-mode :is(#panes, #external-change-banner) { margin-inline: calc((var(--rail) + var(--outline-reserve)) / 2); }
   .immersive-mode :is(.editor-sheet, #primary-pane .source-editor) {
     background: transparent;
     box-shadow: none;
@@ -5269,10 +5396,21 @@ dialog::backdrop {
   .split-pane { border: 0; border-top: 1px solid var(--ui-border); }
 }
 
+/* 沉浸切换会同时改动外边距与宽度：这些布局节点本身不做 CSS 过渡，避免同一轮布局量到旧尺寸；正常偏好下 #panes 的平移仍由脚本动画完成 */
+@media screen {
+  #editor-stage, #panes, #external-change-banner, #outline-dock {
+    transition: none;
+  }
+}
+
 @media (prefers-reduced-motion: reduce) {
   *, *::before, *::after {
     transition-duration: 0.01ms !important;
     animation-duration: 0.01ms !important;
+  }
+  /* 减少动态效果时，通配符只改时长；布局节点若沿用默认 transition-property: all，外边距也会被补出 0.01ms 过渡，这里明确禁用 */
+  #editor-stage, #panes, #external-change-banner, #outline-dock {
+    transition: none !important;
   }
 }
 
@@ -5288,7 +5426,7 @@ dialog::backdrop {
     --editor-font-size: 15.5px !important;
   }
   #immersive-backdrop, #immersive-lamp, #immersive-peek-host, [class^="peek-"], #split-resizer,
-  #topbar, #sidebar, #sidebar-resizer, #statusbar, #findbar, #external-change-banner, .floating-menu, .floating-bar, .width-popover, .skin-popover, .code-block-head, .raw-html-edit-btn, .raw-html-editor, .toast {
+  #topbar, #sidebar, #sidebar-resizer, #statusbar, #findbar, #external-change-banner, .floating-menu, .floating-bar, .width-popover, .skin-popover, .code-block-head, .raw-html-edit-btn, .raw-html-editor, .toast, #outline-dock {
     display: none !important;
   }
   html, body, #shell, #workspace, #editor-stage, #panes, #primary-pane, #wysiwyg-scroll {

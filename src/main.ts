@@ -813,18 +813,35 @@ function applyStage(m: LayoutMetrics) {
 /** 立即同步刷新布局并返回结果，供宽度滑块、沉浸切换等需要当场测量的调用使用 */
 function refreshLayout() {
   layoutQueued = false;
+  if (observerLayoutTimer) {
+    window.clearTimeout(observerLayoutTimer);
+    observerLayoutTimer = 0;
+  }
   syncOutlineDock();
   applyStage(measureStage());
   reconcileSlideWithLayout();
 }
 let layoutQueued = false;
-/** 合并同一轮任务里的重复布局刷新（打开文档、切标签、尺寸观察者同一帧内多次触发） */
+let observerLayoutTimer = 0;
+/** 合并同一轮任务里的重复布局刷新（打开文档、切标签、窗口尺寸变化同一轮内多次触发） */
 function queueLayoutRefresh(): void {
   if (layoutQueued) return;
   layoutQueued = true;
   queueMicrotask(() => {
     if (layoutQueued) refreshLayout();
   });
+}
+/**
+ * ResizeObserver 回调不能走微任务：微任务仍在浏览器同一帧的观察投递轮次内执行，
+ * 此时刷新布局改写被观察容器的尺寸会触发 “ResizeObserver loop completed with undelivered notifications”。
+ * 改投到下一个宏任务，同一轮多次通知只排一次；若已被同步刷新消化则自动取消，不重复刷新。
+ */
+function queueObserverLayoutRefresh(): void {
+  if (observerLayoutTimer) return;
+  observerLayoutTimer = window.setTimeout(() => {
+    observerLayoutTimer = 0;
+    refreshLayout();
+  }, 0);
 }
 let splitResizer: ReturnType<typeof attachSplitResizer>;
 function bindStage() {
@@ -837,7 +854,7 @@ function bindStage() {
       refreshLayout();
     },
   });
-  const resize = new ResizeObserver(() => queueLayoutRefresh());
+  const resize = new ResizeObserver(() => queueObserverLayoutRefresh());
   for (const el of [panes, $('editor-stage'), $('primary-pane'), $('external-change-banner'), $('workspace'), $('sidebar')]) resize.observe(el);
   window.addEventListener('resize', () => queueLayoutRefresh());
   document.fonts?.addEventListener('loadingdone', blueEd.refreshFloatingTools);

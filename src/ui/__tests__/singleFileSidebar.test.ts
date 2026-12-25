@@ -8,6 +8,8 @@ const rawIndex = readFileSync('index.html', 'utf8');
 const page = new DOMParser().parseFromString(rawIndex, 'text/html');
 const cleanup: (() => void)[] = [];
 let rafCallbacks: FrameRequestCallback[] = [];
+let resizeCallbacks: (() => void)[] = [];
+let resizeObserved: Element[] = [];
 
 const el = <T extends HTMLElement = HTMLElement>(id: string) => document.getElementById(id) as T;
 const settle = (ms = 30) => new Promise(resolve => setTimeout(resolve, ms));
@@ -76,8 +78,15 @@ async function boot(opts: BootOptions = {}) {
     dlg.close = () => { dlg.open = false; dlg.dispatchEvent(new Event('close')); };
   });
   vi.stubGlobal('matchMedia', () => ({ matches: false, addEventListener() {} }));
-  vi.stubGlobal('ResizeObserver', class { observe() {} unobserve() {} disconnect() {} });
+  vi.stubGlobal('ResizeObserver', class {
+    constructor(cb: () => void) { resizeCallbacks.push(cb); }
+    observe(target: Element) { resizeObserved.push(target); }
+    unobserve() {}
+    disconnect() {}
+  });
   rafCallbacks = [];
+  resizeCallbacks = [];
+  resizeObserved = [];
   if (opts.rafQueue) {
     let id = 0;
     vi.stubGlobal('requestAnimationFrame', (cb: FrameRequestCallback) => { rafCallbacks.push(cb); return ++id; });
@@ -173,6 +182,8 @@ function resetBoot() {
   delete document.documentElement.dataset.immersiveWing;
   localStorage.clear();
   rafCallbacks = [];
+  resizeCallbacks = [];
+  resizeObserved = [];
   vi.useRealTimers();
   vi.restoreAllMocks();
   vi.unstubAllGlobals();
@@ -1931,5 +1942,52 @@ describe('右侧大纲：按钮、命令、避让、键盘与焦点', () => {
     // 手动开关左栏仍按原规则保存偏好
     expect(booted.prefs.sidebar).toBe(true);
     expect(el('outline-dock').classList.contains('hidden')).toBe(false);
+  });
+});
+
+describe('ResizeObserver 布局刷新脱离微任务防循环', () => {
+  it('同一轮多次通知不在微任务里刷新，只合并执行一次宏任务刷新；被后续同步刷新消化后自动取消', async () => {
+    await boot({
+      tauri: true,
+      settings: { outlineDock: 'right', sidebar: true, sidebarPane: 'files', sidebarWidth: 248 },
+      layout: { workspaceWidth: 1366, sidebarWidth: 248 },
+    });
+    expect(el('outline-dock').classList.contains('hidden')).toBe(false);
+    expect(resizeObserved).toEqual(expect.arrayContaining([el('panes'), el('editor-stage'), el('primary-pane')]));
+    expect(resizeCallbacks.length).toBeGreaterThan(0);
+    const notify = () => resizeCallbacks.forEach(cb => cb());
+    // 统计工作区量宽次数即 refreshLayout 执行次数（每次刷新 syncOutlineDock 恰好量一次）
+    let wsReads = 0;
+
+    // 工作区宽 1215（舞台 967 < 968）放不下右栏
+    el('workspace').getBoundingClientRect = () => { wsReads += 1; return layoutRect(1215); };
+    notify();
+    notify();
+    await settleMicrotasks();
+    // 微任务里绝不刷新：否则会在浏览器同一帧的 ResizeObserver 投递轮次内改写被观察容器尺寸，触发循环报错
+    expect(wsReads).toBe(0);
+    expect(el('outline-dock').classList.contains('hidden')).toBe(false);
+    expect(outlineParentId()).toBe('outline-dock');
+
+    // 下一个宏任务才刷新，且同一轮多次通知只刷一次
+    await settle(10);
+    expect(wsReads).toBe(1);
+    expect(el('outline-dock').classList.contains('hidden')).toBe(true);
+    expect(outlineParentId()).toBe('pane-outline');
+
+    // 恢复 1366：观察通知刚排上宏任务，随后 applySidebarWidth 触发的同步刷新先消化掉
+    wsReads = 0;
+    el('workspace').getBoundingClientRect = () => { wsReads += 1; return layoutRect(1366); };
+    notify();
+    const api = (window as unknown as { __blueV1: { applySidebarWidth: (px: number, persist?: boolean) => void } }).__blueV1;
+    api.applySidebarWidth(248, false);
+    await settleMicrotasks();
+    expect(wsReads).toBe(1);
+    expect(el('outline-dock').classList.contains('hidden')).toBe(false);
+    expect(outlineParentId()).toBe('outline-dock');
+
+    // 已排队的观察者定时器已被合并取消，宏任务过后不白刷第二次
+    await settle(10);
+    expect(wsReads).toBe(1);
   });
 });

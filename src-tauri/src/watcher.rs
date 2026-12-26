@@ -3885,18 +3885,18 @@ mod tests {
         st.watch_impl(name, sink.clone()).unwrap();
         let original = reg_id_of(&st.shared, name);
         let before = fs::metadata(docs).unwrap();
-        let old_id = dir_id_of(&before, docs);
+        let old_id = resolve_existing_dir(docs).unwrap().id;
         let saved = dir.path().join("saved");
         fs::rename(docs, &saved).unwrap();
         recreate_with_same_creation_time(docs, &before);
-        let moved = resolve_existing_dir(&saved).unwrap().id;
-        assert_ne!(old_id, moved);
+        let moved = resolve_existing_dir(&saved).unwrap();
+        assert_ne!(old_id, moved.id);
         let current = resolve_existing_dir(docs).unwrap().id;
         assert_ne!(old_id, current);
         let DirId::Physical { key, volume_serial, file_index } = old_id else {
             panic!("应取得 NTFS 目录的物理编号");
         };
-        assert_eq!(moved, DirId::Physical { key: path_key(&saved), volume_serial, file_index });
+        assert_eq!(moved.id, DirId::Physical { key: path_key(&moved.real), volume_serial, file_index });
         assert!(matches!(current, DirId::Physical { key: ref k, file_index: i, .. }
             if *k == key && i != file_index));
         fs::write(&old, "initial").unwrap();

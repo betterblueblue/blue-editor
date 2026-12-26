@@ -36,13 +36,61 @@ fn only_tag_pushes_require_signing_and_publish() {
 #[cfg(target_os = "macos")]
 use {common::{has_ext, MD_EXTS}, std::path::Path, tauri::Emitter};
 
+#[cfg(target_os = "macos")]
+const MACOS_TRAFFIC_LIGHT_POSITION: tauri::utils::config::LogicalPosition =
+    tauri::utils::config::LogicalPosition { x: 14.0, y: 24.0 };
+
+#[cfg(target_os = "macos")]
+fn apply_macos_window_config(main: &mut tauri::utils::config::WindowConfig) {
+    main.decorations = true;
+    main.title_bar_style = tauri::TitleBarStyle::Overlay;
+    main.hidden_title = true;
+    if main.traffic_light_position.is_none() {
+        main.traffic_light_position = Some(MACOS_TRAFFIC_LIGHT_POSITION.clone());
+    }
+}
+
+#[cfg(target_os = "macos")]
+fn configure_macos_main_window(context: &mut tauri::Context<tauri::Wry>) {
+    if let Some(main) = context
+        .config_mut()
+        .app
+        .windows
+        .iter_mut()
+        .find(|window| window.label == "main")
+    {
+        apply_macos_window_config(main);
+    }
+}
+
+#[cfg(all(test, target_os = "macos"))]
+#[test]
+fn macos_main_window_config_matches_traffic_light_position() {
+    let mut cfg = tauri::utils::config::WindowConfig::default();
+    cfg.label = "main".into();
+    apply_macos_window_config(&mut cfg);
+    assert!(cfg.decorations);
+    assert_eq!(cfg.title_bar_style, tauri::TitleBarStyle::Overlay);
+    assert!(cfg.hidden_title);
+    assert_eq!(cfg.traffic_light_position, Some(MACOS_TRAFFIC_LIGHT_POSITION));
+
+    let mac_json: serde_json::Value =
+        serde_json::from_str(include_str!("../tauri.macos.conf.json")).unwrap();
+    let pos = &mac_json["app"]["windows"][0]["trafficLightPosition"];
+    assert_eq!(pos["x"].as_f64(), Some(MACOS_TRAFFIC_LIGHT_POSITION.x));
+    assert_eq!(pos["y"].as_f64(), Some(MACOS_TRAFFIC_LIGHT_POSITION.y));
+}
+
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
-    #[cfg_attr(not(windows), allow(unused_mut))]
+    #[cfg_attr(not(any(windows, target_os = "macos")), allow(unused_mut))]
     let mut context = tauri::generate_context!();
     // Windows：关闭配置里的自动建窗，由 setup 在确认本进程负责开窗后手动创建，避免转发进程启动 WebView
     #[cfg(windows)]
     let main_window_config = windows_open::take_main_window_config(&mut context);
+    // macOS：统一在建窗前启用原生红绿灯一体式顶栏与垂直居中位置，覆盖 dev 与 CI 打包配置
+    #[cfg(target_os = "macos")]
+    configure_macos_main_window(&mut context);
 
     let app = tauri::Builder::default()
         .plugin(tauri_plugin_dialog::init())
@@ -313,12 +361,6 @@ pub fn run() {
 
             // 分平台初始化原生窗口框架，并在启动首帧按已保存皮肤刷色避免闪白或露系统强调色
             if let Some(win) = app.get_webview_window("main") {
-                // macOS 兜底确保保留原生红绿灯一体式顶栏（主配置亦在 tauri.macos.conf.json 中声明）
-                #[cfg(target_os = "macos")]
-                {
-                    let _ = win.set_decorations(true);
-                    let _ = win.set_title_bar_style(tauri::TitleBarStyle::Overlay);
-                }
                 // Windows 无边框窗口显式开启原生阴影与圆角（Win10 不支持圆角时由 DWM 静默忽略）
                 #[cfg(target_os = "windows")]
                 {

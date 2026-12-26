@@ -144,7 +144,7 @@ html.platform-windows.is-tauri #topbar::before {
 }
 
 html.platform-macos #topbar {
-  padding-left: 76px;
+  padding-left: 84px;
 }
 
 #topbar :is(button, a, input, select, .tab-item, .win-controls, [role="tab"]) {

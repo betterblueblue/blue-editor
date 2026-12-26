@@ -25,7 +25,7 @@ jobs:
       matrix:
         include:
           - name: macOS (Apple Silicon + Intel)
-            os: macos-latest
+            os: macos-15
             platform: macos
             targets: "aarch64-apple-darwin, x86_64-apple-darwin"
             cache_key: macos-dual

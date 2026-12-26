@@ -5,7 +5,7 @@
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <meta http-equiv="Content-Security-Policy" content="default-src 'self'; connect-src https://api.github.com; object-src 'none'; base-uri 'none'; form-action 'none'; require-trusted-types-for 'script'">
   <title>Blue Editor · 轻快的本地 Markdown 编辑器</title>
-  <meta name="description" content="双击 .md 秒开，所见即所得。Blue Editor 支持本地写作、一键中文排版和公众号预览。原生支持 9 种常用 Mermaid 图表，用到时才加载，配色自动适配 6 套皮肤，支持适宽缩放、拖拽平移、大图弹窗与导出 SVG/PNG。可导出高清长图、PDF、独立 HTML 和 Word，超长文章导长图会自动降倍。适用于 Windows 与 macOS。">
+  <meta name="description" content="双击 .md 秒开，所见即所得。Blue Editor 支持本地写作、一键中文排版和公众号预览。原生支持 9 种常用 Mermaid 图表，用到时才加载，配色自动适配 6 套皮肤，支持适宽缩放、拖拽平移、大图弹窗与导出 SVG/PNG。可导出高清长图、PDF、独立 HTML、Word 和 EPUB 电子书，超长文章导长图会自动降倍。适用于 Windows 与 macOS。">
   <link rel="icon" href="./assets/app-icon.svg">
   <link rel="stylesheet" href="./themes.css">
   <link rel="stylesheet" href="./styles.css">
@@ -58,7 +58,7 @@
         <a href="#download">全部下载方式 <span aria-hidden="true">↓</span></a>
       <div class="install-shortcuts"><button data-copy="scoop" aria-label="复制 Scoop 安装命令"><svg><use href="#copy"/></svg>Scoop</button><button data-copy="brew" aria-label="复制 Homebrew 安装命令"><svg><use href="#copy"/></svg>Homebrew</button></div>
       </div>
-      <div class="facts"><span><b data-size="windows">3.32 MB</b> 安装包</span><span>纯本地免登录</span><span>Windows &amp; macOS</span><span>MIT 开源</span></div>
+      <div class="facts"><span><b data-size="windows">3.35 MiB</b> 安装包</span><span>纯本地免登录</span><span>Windows &amp; macOS</span><span>MIT 开源</span></div>
     </section>
     <section id="try" class="workbench" data-mode="daily" aria-label="在线试写">
       <div class="toolbar">
@@ -106,7 +106,7 @@
     <section class="section" id="speed">
       <div><h2>安装包更小，长文打开更快</h2>
         <div class="chart" aria-label="Blue Editor 与旧版对比">
-          <strong>Windows 安装包</strong><span><meter value="3.32" max="111"></meter>3.32 MB</span><span><meter value="111" max="111"></meter>111 MB</span>
+          <strong>Windows 安装包</strong><span><meter value="3.35" max="111"></meter>3.35 MiB</span><span><meter value="111" max="111"></meter>111 MB</span>
           <strong>载入 175 KB 长文</strong><span><meter value="0.3" max="5"></meter>约 0.3 秒</span><span><meter value="5" max="5"></meter>约 5 秒</span>
         </div>
         <small class="legend">Blue Editor <span>旧版 v0.5.6（Electron）</span>单键响应约 4 ms</small>
@@ -119,11 +119,11 @@
       <div class="philosophy-grid">
         <article>
           <h3>为什么从 Electron 换成 Tauri 2</h3>
-          <p>最早的 v0.5.x 用 Electron 和 Vditor 写成，安装包超过 110 MB，打开稍长的文档容易卡顿。换成 Tauri 2、系统自带 WebView（Windows 复用 WebView2、macOS 复用 WKWebView，全机共享一份，不用每个软件各塞一份上百 MB 内核）和 ProseMirror 后，安装包降到 3.3 MB 左右，响应轻快许多。不同系统间确实会有少量渲染差异，但对免费开源的轻量写作工具来说，这是务实的取舍。</p>
+          <p>最早的 v0.5.x 用 Electron 和 Vditor 写成，安装包超过 110 MB，打开稍长的文档容易卡顿。换成 Tauri 2、系统自带 WebView（Windows 复用 WebView2、macOS 复用 WKWebView，全机共享一份，不用每个软件各塞一份上百 MB 内核）和 ProseMirror 后，安装包降到 3.35 MiB 左右，响应轻快许多。不同系统间确实会有少量渲染差异，但对免费开源的轻量写作工具来说，这是务实的取舍。</p>
         </article>
         <article>
           <h3>和 Typora 有什么区别</h3>
-          <p>Typora 是一款经典成熟的付费编辑器，多年打磨的细节和生态很扎实。Blue Editor 不想替代它，而是更偏重日常写作与发布的开箱即用：MIT 免费开源，自带 6 套文房风皮肤、一键中文排版、公式、9 种 Mermaid 图表和本地时光机，写完还能一键复制到公众号、知乎、掘金，或导出高清长图、Word、PDF 等格式。</p>
+          <p>Typora 是一款经典成熟的付费编辑器，多年打磨的细节和生态很扎实。Blue Editor 不想替代它，而是更偏重日常写作与发布的开箱即用：MIT 免费开源，自带 6 套浅深主题皮肤、一键中文排版、公式、9 种 Mermaid 图表和本地时光机，写完还能一键复制到公众号、知乎、掘金，或导出高清长图、Word、PDF 和 EPUB 电子书。</p>
         </article>
         <article>
           <h3>最适合怎样的你</h3>
@@ -138,10 +138,10 @@
     <section class="section" id="roadmap">
       <h2>后续计划与需求征集</h2>
       <div class="roadmap-card">
-        <p><strong>最新 v1.13.0 已交付本机 PicGo / PicList 图床自动上传，并支持 Word 与高清长图导出当次可选本地副本</strong>，写技术博客和多平台发稿更省心。后续仍保持轻量、纯本地的原则，以下功能将按大家在 GitHub Issues 的反馈热度陆续单独排期更新，影响正常使用的问题也会及时排查处理。</p>
+        <p><strong>v1.14.0 已支持直接导出 EPUB 3 电子书，无需安装 Pandoc。</strong>长文会自动分章并生成目录，图表和图片也能随书离线阅读。macOS 顶栏的红绿灯已垂直居中，左侧留白也做了调整。接下来会根据大家在 GitHub Issues 的反馈安排开发。</p>
         <ul class="roadmap-list">
-          <li><strong>原生导出 EPUB 电子书（免装 Pandoc）</strong>：复用内置打包与图表公式处理直接生成带目录的 EPUB 3，开箱即用不依赖外部工具</li>
           <li><strong>从文档打开关联的本地 HTML 报告</strong>：点击当前文档子目录的本地网页链接时经校验交给系统浏览器打开，不往主窗口内嵌脚本</li>
+          <li><strong>自定义快捷键或常见编辑器键位预设</strong>，根据使用反馈评估需求，并检查与系统快捷键的冲突。</li>
           <li><strong>持续打磨 Windows 与 macOS 体验</strong>：暂不计划开发 Linux 或安卓端，按真实反馈稳步补齐独立 HTML / PDF 缺图提示等细节</li>
         </ul>
         <div class="roadmap-actions">
@@ -151,16 +151,16 @@
       </div>
     </section>
     <section class="section" id="download">
-      <div class="release"><h2>下载 Blue Editor</h2><a href="https://github.com/betterblueblue/blue-editor/releases/latest"><span id="version">v1.13.0</span> · <time>2026-12-26</time> 发布 ↗</a></div>
+      <div class="release"><h2>下载 Blue Editor</h2><a href="https://github.com/betterblueblue/blue-editor/releases/latest"><span id="version">v1.14.0</span> · <time>2026-12-26</time> 发布 ↗</a></div>
       <div class="packages">
         <article><h3><svg><use href="#win"/></svg>Windows</h3>
-          <a id="windows" class="package" href="https://github.com/betterblueblue/blue-editor/releases/download/v1.13.0/Blue-Editor_1.13.0_x64-setup.exe">NSIS 安装包 · x64 <span data-size="windows">3.32 MB</span><svg><use href="#down"/></svg></a>
-          <a id="portable" class="package" href="https://github.com/betterblueblue/blue-editor/releases/download/v1.13.0/Blue-Editor-1.13.0-portable.exe">免安装绿色版 · x64 <span data-size="portable">6.43 MB</span><svg><use href="#down"/></svg></a>
+          <a id="windows" class="package" href="https://github.com/betterblueblue/blue-editor/releases/download/v1.14.0/Blue-Editor_1.14.0_x64-setup.exe">NSIS 安装包 · x64 <span data-size="windows">3.35 MiB</span><svg><use href="#down"/></svg></a>
+          <a id="portable" class="package" href="https://github.com/betterblueblue/blue-editor/releases/download/v1.14.0/Blue-Editor-1.14.0-portable.exe">免安装绿色版 · x64 <span data-size="portable">6.45 MiB</span><svg><use href="#down"/></svg></a>
           <button data-copy="scoop"><svg><use href="#copy"/></svg>复制 Scoop 安装命令</button>
         </article>
         <article><h3><svg><use href="#apple"/></svg>macOS</h3>
-          <a id="silicon" class="package" href="https://github.com/betterblueblue/blue-editor/releases/download/v1.13.0/Blue-Editor_1.13.0_aarch64.dmg">Apple Silicon · .dmg <span data-size="silicon">5.42 MB</span><svg><use href="#down"/></svg></a>
-          <a id="intel" class="package" href="https://github.com/betterblueblue/blue-editor/releases/download/v1.13.0/Blue-Editor_1.13.0_x64.dmg">Intel · .dmg <span data-size="intel">5.61 MB</span><svg><use href="#down"/></svg></a>
+          <a id="silicon" class="package" href="https://github.com/betterblueblue/blue-editor/releases/download/v1.14.0/Blue-Editor_1.14.0_aarch64.dmg">Apple Silicon · .dmg <span data-size="silicon">5.45 MiB</span><svg><use href="#down"/></svg></a>
+          <a id="intel" class="package" href="https://github.com/betterblueblue/blue-editor/releases/download/v1.14.0/Blue-Editor_1.14.0_x64.dmg">Intel · .dmg <span data-size="intel">5.63 MiB</span><svg><use href="#down"/></svg></a>
           <button data-copy="brew"><svg><use href="#copy"/></svg>复制 Homebrew 安装命令</button>
           <small>首次打开若提示无法验证开发者，请到「系统设置 → 隐私与安全性」点「仍要打开」。</small>
         </article>

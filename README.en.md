@@ -6,7 +6,7 @@
 
 <p align="center">
   A fast, local Markdown editor for WYSIWYG writing and publishing<br>
-  Tauri 2 + Rust + ProseMirror · ~3.45 MB Installer · Windows &amp; macOS
+  Tauri 2 + Rust + ProseMirror · ~3.35 MB Installer · Windows &amp; macOS
 </p>
 
 <p align="center">
@@ -37,7 +37,7 @@
 
 ## Features
 
-Blue Editor reads and writes local Markdown files. You can work offline without an account. Using the system webview keeps the native desktop installer around 3.45 MB.
+Blue Editor reads and writes local Markdown files. You can work offline without an account. Using the system webview keeps the native desktop installer around 3.35 MB.
 
 ### Two writing modes
 
@@ -55,7 +55,7 @@ On wide screens, choose Morning Mist (晨雾) or Writing Desk (书案) for the m
 
 - **Document outline**: Press `Ctrl+J` (`Cmd+J` on macOS) in any mode, or click **大纲目录** at the top left in immersive mode. Click a heading to jump to it. Notes without headings show the opening words of each paragraph instead. Use `↑` and `↓` to select, `Enter` to jump, or `Esc` to close. When you open a single `.md` file, the sidebar temporarily switches to the outline, and you can open the containing folder or close the current folder in one click.
 
-### Six themes inspired by the Chinese study
+### Six built-in light and dark themes
 
 The light themes are Porcelain (青瓷), Cinnabar (笺纸), and Gazette (刊物). The dark themes range from cool to warm: Midnight (深靛) uses deep blues, Basalt (玄石) a neutral matte charcoal, and Pine Ink (松烟) a warm tea-brown ink with amber accents inspired by pine resin. Hover over the palette in the bottom bar to preview a theme, or follow the system appearance.
 
@@ -63,9 +63,10 @@ The light themes are Porcelain (青瓷), Cinnabar (笺纸), and Gazette (刊物)
 
 - **Local history**: Blue Editor saves drafts automatically, keeps up to 100 snapshots, and watches for changes made by other apps. Compare edits line by line before restoring a version.
 - **WYSIWYG editing**: Type `/` to insert a block or select text to add a link. Preview equations live with KaTeX and read code with syntax highlighting. Fix Chinese punctuation and spacing in one click, then undo the entire pass with `Ctrl+Z`.
-- **Native Mermaid diagrams**: Write a `` ```mermaid `` code block directly in your document to draw 9 common diagram types, including flowcharts, sequence diagrams, state diagrams, class diagrams, ER diagrams, Gantt charts, mind maps, Git graphs, and pie charts. You can also insert ready-made examples from the `/` menu or the `Ctrl+K` command palette. Diagrams load on demand, so documents without diagrams stay light and open instantly, and their colors follow all six themes as well as the system light/dark mode. Wide diagrams scale to fit by default, and you can zoom in and drag to pan. Open any diagram in a separate dialog for a large preview, or export a single diagram as SVG or PNG with the current theme's background; whole documents can also be exported to images, PDF, single-file HTML, and Word.
+- **Native Mermaid diagrams**: Write a `` ```mermaid `` code block directly in your document to draw 9 common diagram types, including flowcharts, sequence diagrams, state diagrams, class diagrams, ER diagrams, Gantt charts, mind maps, Git graphs, and pie charts. You can also insert ready-made examples from the `/` menu or the `Ctrl+K` command palette. Diagrams load on demand, so documents without diagrams stay light and open instantly, and their colors follow all six themes as well as the system light/dark mode. Wide diagrams scale to fit by default, and you can zoom in and drag to pan. Open any diagram in a separate dialog for a large preview, or export a single diagram as SVG or PNG with the current theme's background; whole documents can also be exported to images, PDF, single-file HTML, Word, and EPUB 3. EPUB books include diagrams as PNG images for offline reading.
 - **Publish across platforms**: Check the layout in a 375 px mobile preview, then copy formatted text for WeChat Official Accounts, Zhihu, or Juejin in one click. The WeChat format turns external links into footnotes. Turn a selection into a 2× PNG quote card for Xiaohongshu or WeChat Moments.
-- **Export**: Save as an HD long image (PNG, with desktop and mobile layouts), Word (`.docx`), single-file HTML, or PDF without headers or footers. No Office or Pandoc required. Plain Markdown badges are laid out in a centered row that stays aligned in the editor, publish preview, and print. For very long articles, long-image export automatically steps down the scale between 1× and 2×.
+- **External changes and image uploads**: Open files and the folder tree refresh automatically when you make changes in another app. Optional uploads through a local PicGo or PicList client are off by default and apply to newly pasted or dropped images.
+- **Export**: Save as an HD long image (PNG, with desktop and mobile layouts), Word (`.docx`), EPUB 3 (`.epub`), single-file HTML, or PDF without headers or footers. No Office or Pandoc required. EPUB books work offline. Long documents split into chapters automatically, with both EPUB 3 and NCX tables of contents for newer and older readers. Plain Markdown badges are laid out in a centered row that stays aligned in the editor, publish preview, and print. For very long articles, long-image export automatically steps down the scale between 1× and 2×.
 
 ## Design Philosophy and Boundaries
 
@@ -75,7 +76,7 @@ The earliest v0.5.x releases were built with Electron and Vditor. The installer 
 
 ### How it differs from Typora
 
-Typora is a classic, mature paid editor, polished over many years with a strong ecosystem around it. Blue Editor is not meant to replace it. It leans instead toward being ready out of the box for everyday writing and publishing: it is free and open source under the MIT license, easy on the eyes, and ships with six Chinese study-inspired themes, one-click Chinese typography cleanup, math formulas, nine Mermaid diagram types, and a local version history. When a draft is done, you can copy it straight to WeChat Official Accounts, Zhihu, or Juejin in one click, or export it as an HD long image, Word, PDF, single-file HTML, or a quote card, without hunting for themes, installing plugins, or fighting with formatting.
+Typora is a classic, mature paid editor, polished over many years with a strong ecosystem around it. Blue Editor is not meant to replace it. It leans instead toward being ready out of the box for everyday writing and publishing: it is free and open source under the MIT license, easy on the eyes, and ships with six built-in light and dark themes, one-click Chinese typography cleanup, math formulas, nine Mermaid diagram types, and a local version history. When a draft is done, you can copy it straight to WeChat Official Accounts, Zhihu, or Juejin in one click, or export it as an HD long image, Word, PDF, single-file HTML, an offline EPUB 3 book (no Pandoc required), or a quote card, without hunting for themes, installing plugins, or fighting with formatting.
 
 ### Who it is for
 
@@ -218,7 +219,7 @@ The older version included heavier features such as ECharts and Pandoc-based aca
 ## Contributors
 
 - **[@Ahaxzh](https://github.com/Ahaxzh)**: contributed through PR #18 — inline centered layout for plain Markdown badges, fit-to-width zoom and drag-to-pan for Mermaid diagrams, and a fix for the stray outline when a document opens with a centered HTML block; through PR #22 — bringing badged rows and centered blocks to multi-platform copy, split preview, HTML and long-image export, automatic downscaling for very long image exports, and draggable floating scroll indicators; through PR #23 — expanding the macOS native menu bar with common File, Edit, View, and Help actions; and through PR #26 — adding a brief highlight on the target heading after outline jumps.
-- **[@canvascat](https://github.com/canvascat)**: contributed through PR #24 — unified task-list checkbox and syntax-highlighting styles across split preview, multi-platform publishing, single-file HTML export, and source printing by reusing the existing highlighter with no new dependencies.
+- **[@canvascat](https://github.com/canvascat)**: contributed through PR #24 — unified task-list checkbox and syntax-highlighting styles across split preview, multi-platform publishing, single-file HTML export, and source printing by reusing the existing highlighter with no new dependencies. PR #27 vertically centered the native macOS traffic lights and adjusted the left padding in the title bar.
 - **[@HEOJUNFO](https://github.com/HEOJUNFO)**: reported and reproduced the adjacent-line formatted span spacing bug via PR #10 and contributed regression test cases (fixed in v1.9.1).
 
 Issues and pull requests are always welcome.

@@ -5,7 +5,25 @@ on:
   push:
     branches:
       - main
+    paths-ignore:
+      - README.md
+      - README.en.md
+      - ROADMAP.md
+      - CHANGELOG.md
+      - LICENSE
+      - docs/screenshots/**
+      - .github/workflows/release.yml
+      - .github/workflows/pages.yml
   pull_request:
+    paths-ignore:
+      - README.md
+      - README.en.md
+      - ROADMAP.md
+      - CHANGELOG.md
+      - LICENSE
+      - docs/screenshots/**
+      - .github/workflows/release.yml
+      - .github/workflows/pages.yml
 
 permissions:
   contents: read
@@ -25,7 +43,7 @@ jobs:
           - name: Windows
             os: windows-latest
           - name: macOS
-            os: macos-latest
+            os: macos-15
     steps:
       - name: 检出代码
         uses: actions/checkout@v4

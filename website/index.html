@@ -131,7 +131,7 @@
         </article>
         <article>
           <h3>不勉强它做什么</h3>
-          <p>它面向日常写作，不适合做超出定位的事：几十 MB、几百 MB 甚至几 GB 的超大 Markdown 或日志文件，虽然有分级保护不会直接卡死，但阅读和检索更适合交给 VS Code、Sublime Text 等工具。为了界面干净、体积克制，也不计划内置 AI 聊天续写、云同步账号或常驻工具栏。</p>
+          <p>它面向日常写作，不适合做超出定位的事：几十 MB、几百 MB 甚至几 GB 的超大 Markdown 或日志文件，虽然有分级保护不会直接卡死，但阅读和检索更适合交给 VS Code、Sublime Text 等工具。为了界面干净、体积克制，也不计划内置 AI 聊天续写、云同步账号、常驻工具栏，或万能文档格式导入器——把杂乱的 Word、PDF 或网页转成 Markdown 更适合交给外部 AI Agent 搭配 MarkItDown、Pandoc 等工具处理，生成 .md 后由 Blue Editor 自动刷新接手写作与发布。</p>
         </article>
       </div>
     </section>
@@ -140,7 +140,7 @@
       <div class="roadmap-card">
         <p><strong>最新 v1.13.0 已交付本机 PicGo / PicList 图床自动上传，并支持 Word 与高清长图导出当次可选本地副本</strong>，写技术博客和多平台发稿更省心。后续仍保持轻量、纯本地的原则，以下功能将按大家在 GitHub Issues 的反馈热度陆续单独排期更新，影响正常使用的问题也会及时排查处理。</p>
         <ul class="roadmap-list">
-          <li><strong>调用本机 Pandoc 导出 EPUB 电子书</strong>：检测到本机已安装 Pandoc 3.x 时直接支持生成 EPUB 3，不增加安装包体积</li>
+          <li><strong>原生导出 EPUB 电子书（免装 Pandoc）</strong>：复用内置打包与图表公式处理直接生成带目录的 EPUB 3，开箱即用不依赖外部工具</li>
           <li><strong>从文档打开关联的本地 HTML 报告</strong>：点击当前文档子目录的本地网页链接时经校验交给系统浏览器打开，不往主窗口内嵌脚本</li>
           <li><strong>持续打磨 Windows 与 macOS 体验</strong>：暂不计划开发 Linux 或安卓端，按真实反馈稳步补齐独立 HTML / PDF 缺图提示等细节</li>
         </ul>

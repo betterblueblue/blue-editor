@@ -174,7 +174,7 @@ export function buildGuide({ source, version, tauriVersion, sample, sizes, home 
   verifySample(sample,bytes);
   const pages = excerpts(bytes);
   const chapter = n => sections[n-1].id;
-  const { mist, desk, icon } = workshop(home,chapter);
+  const { mist, desk, icon } = workshop(home.replace(/\r\n?/g, '\n'),chapter);
   const nav = [...tools, ...sections.map(h => [h.id, h.text])].map(([id,title]) => `<a href="#${id}">${esc(title)}</a>`).join('\n');
   return `<!doctype html>
 <!-- 由 docs/USER_GUIDE.md 和 src/ui/helpCatalog.ts 生成，请运行 npm run guide:build 更新。 -->

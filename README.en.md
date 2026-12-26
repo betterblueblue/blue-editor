@@ -6,7 +6,7 @@
 
 <p align="center">
   A fast, local Markdown editor for WYSIWYG writing and publishing<br>
-  Tauri 2 + Rust + ProseMirror · ~3.35 MB Installer · Windows &amp; macOS
+  Tauri 2 + Rust + ProseMirror · 3.35 MiB Windows Installer · Windows &amp; macOS
 </p>
 
 <p align="center">
@@ -37,7 +37,7 @@
 
 ## Features
 
-Blue Editor reads and writes local Markdown files. You can work offline without an account. Using the system webview keeps the native desktop installer around 3.35 MB.
+Blue Editor reads and writes local Markdown files. You can work offline without an account. Using the system webview keeps the Windows installer at 3.35 MiB.
 
 ### Two writing modes
 
@@ -130,18 +130,18 @@ scoop install betterblueblue/blue-editor
 
 ### Download manually
 
-Get the latest build from [GitHub Releases](https://github.com/betterblueblue/blue-editor/releases/latest):
+Download v1.14.1 from [GitHub Releases](https://github.com/betterblueblue/blue-editor/releases/latest):
 
 | Platform | Installer |
 | --- | --- |
-| Windows x64 | NSIS installer · portable `.exe` |
-| macOS | Apple Silicon `.dmg` · Intel `.dmg` |
+| Windows x64 | NSIS installer (3.35 MiB) · portable `.exe` (6.45 MiB) |
+| macOS | Apple Silicon `.dmg` (5.47 MiB) · Intel `.dmg` (5.63 MiB) |
 
 > macOS builds are ad-hoc signed and not yet Apple notarized. If Gatekeeper blocks the first launch, try opening the app once and then click **Open Anyway** in **System Settings → Privacy & Security** (or run `xattr -cr "/Applications/Blue Editor.app"` in Terminal). In-app updates do not require re-signing.
 
 > Windows 11 and up-to-date Windows 10 include WebView2 Runtime; on stripped-down Windows builds without it, the installer will prompt to install it once.
 
-> New to Blue Editor? Read the [Chinese user guide and FAQ](docs/USER_GUIDE.md) (简体中文).
+> New to Blue Editor? Try the [interactive online guide](https://betterblueblue.github.io/blue-editor/guide/) or read the [Chinese user guide and FAQ](docs/USER_GUIDE.md) (简体中文).
 
 ## Keyboard Shortcuts
 

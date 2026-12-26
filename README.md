@@ -6,7 +6,7 @@
 
 <p align="center">
   轻快的本地 Markdown 编辑器，所见即所得，写完就能排版发布<br>
-  Tauri 2 + Rust + ProseMirror · 安装包约 3.35 MB · Windows &amp; macOS
+  Tauri 2 + Rust + ProseMirror · Windows 安装包 3.35 MiB · Windows &amp; macOS
 </p>
 
 <p align="center">
@@ -37,7 +37,7 @@
 
 ## 核心特性
 
-Blue Editor 直接读写本地 Markdown 文件，不用注册，断网也能写。它使用系统自带的浏览器内核，原生桌面安装包约 3.35 MB。
+Blue Editor 直接读写本地 Markdown 文件，不用注册，断网也能写。它使用系统自带的浏览器内核，Windows 安装包仅 3.35 MiB。
 
 ### 两种写作模式
 
@@ -132,18 +132,18 @@ scoop install betterblueblue/blue-editor
 
 ### 手动下载安装包
 
-前往 [GitHub Releases](https://github.com/betterblueblue/blue-editor/releases/latest) 下载最新版本：
+前往 [GitHub Releases](https://github.com/betterblueblue/blue-editor/releases/latest) 下载 v1.14.1：
 
 | 平台 | 安装包 |
 | --- | --- |
-| Windows x64 | NSIS 安装包 · 免安装绿色版 `.exe` |
-| macOS | Apple Silicon `.dmg` · Intel `.dmg` |
+| Windows x64 | NSIS 安装包（3.35 MiB） · 免安装绿色版 `.exe`（6.45 MiB） |
+| macOS | Apple Silicon `.dmg`（5.47 MiB） · Intel `.dmg`（5.63 MiB） |
 
 > macOS 版本使用本地临时签名，尚未经过 Apple 公证。首次打开若被系统提示「无法验证开发者」，先尝试打开一次，再到「系统设置 → 隐私与安全性」点击「仍要打开」（或在终端执行 `xattr -cr "/Applications/Blue Editor.app"`）即可；应用内自动更新后无需重新签名。
 
 > Windows 11 与主流 Windows 10 已内置 WebView2 运行时；若使用删掉了 WebView2 的精简版系统，首次安装时会自动提示补装。
 
-> 第一次使用？可以先看 [Blue Editor 简易使用手册与常见问题](docs/USER_GUIDE.md)，从新建、排版、发布到常见问题都写在里面。
+> 第一次使用？打开[在线使用手册](https://betterblueblue.github.io/blue-editor/guide/)边看边写，或阅读[Blue Editor 简易使用手册与常见问题](docs/USER_GUIDE.md)，从新建、排版、发布到常见问题都写在里面。
 
 ## 常用快捷键
 

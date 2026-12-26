@@ -358,10 +358,12 @@
         <button type="button" class="ptab" data-pub="image" role="tab" aria-selected="false" aria-controls="pub-pane-image" hidden>导出图片</button>
         <button type="button" class="ptab" data-pub="export" role="tab" aria-selected="false" aria-controls="pub-pane-export" title="导出 Word / PDF / HTML">文档导出</button>
       </div>
+      <p id="pub-upload-busy-tip" class="pub-upload-busy hidden" role="status">有图片正在上传，本次按当前内容导出。</p>
 
       <!-- Tab 1：多平台富文本一键复制 -->
       <div id="pub-pane-wechat" class="pub-pane">
         <p class="pub-notice">多平台复制和 Word、PDF、网页导出使用独立排版，不受编辑器当前皮肤影响。</p>
+        <p id="pub-remote-img-hint" class="pub-remote-hint hidden" role="status"></p>
         <div class="pub-controls">
           <label>目标平台
             <select id="pub-platform">
@@ -439,6 +441,22 @@
             <button id="btn-aimg-save" type="button" class="primary-btn" disabled>保存 PNG</button>
           </div>
         </div>
+        <div id="aimg-local-copy-choice" class="local-copy-choice hidden" role="radiogroup" aria-label="长图里的图床图片使用方式">
+          <label class="local-copy-opt">
+            <input id="aimg-local-copy-option-local" type="radio" name="aimg-local-copy" value="local">
+            <span>
+              <strong id="aimg-local-copy-label">本次会话刚上传的 0 张图片：使用上传前的本地图片</strong>
+              <small>避免跨域或离线缺图；本地图片可能不含图床水印、裁剪或脱敏处理，也可能保留原始拍摄信息。</small>
+            </span>
+          </label>
+          <label class="local-copy-opt">
+            <input id="aimg-local-copy-option-remote" type="radio" name="aimg-local-copy" value="remote">
+            <span>
+              <strong>仅用外链</strong>
+              <small>与最终发布内容一致；离线或对方禁止外链时可能缺图。</small>
+            </span>
+          </label>
+        </div>
         <div id="aimg-status" class="aimg-status hidden" role="status" aria-live="polite"></div>
         <div id="aimg-stage" class="aimg-stage">
           <div id="aimg-skeleton" class="aimg-skeleton hidden" aria-hidden="true">
@@ -457,11 +475,28 @@
           <div class="export-item">
             <h2>Word 文档 (.docx)</h2>
             <p>内置纯原生生成器，无需安装 Pandoc，直接保留标题层级、列表、代码块、引用与表格。</p>
+            <div id="docx-local-copy-choice" class="local-copy-choice hidden" role="radiogroup" aria-label="Word 里的图床图片使用方式">
+              <label class="local-copy-opt">
+                <input id="docx-local-copy-option-local" type="radio" name="docx-local-copy" value="local">
+                <span>
+                  <strong id="docx-local-copy-label">本次会话刚上传的 0 张图片：使用上传前的本地图片</strong>
+                  <small>避免跨域或离线缺图；本地图片可能不含图床水印、裁剪或脱敏处理，也可能保留原始拍摄信息。</small>
+                </span>
+              </label>
+              <label class="local-copy-opt">
+                <input id="docx-local-copy-option-remote" type="radio" name="docx-local-copy" value="remote">
+                <span>
+                  <strong>仅用外链</strong>
+                  <small>与最终发布内容一致；离线或对方禁止外链时可能缺图。</small>
+                </span>
+              </label>
+            </div>
+            <p id="docx-local-copy-hint" class="local-copy-hint hidden" role="status">请先选择此次导出要使用的图片方式</p>
             <button id="btn-export-docx" type="button" class="primary-btn">导出 Word (.docx)</button>
           </div>
           <div class="export-item">
             <h2>单文件网页 (.html)</h2>
-            <p>内联排版样式与本地图片，发给任何人双击浏览器即可完美阅读。</p>
+            <p>内联排版样式与本地图片；外链图片仍需要联网才能显示。</p>
             <button id="btn-export-html" type="button" class="primary-btn">导出单文件 HTML</button>
           </div>
           <div class="export-item">
@@ -865,6 +900,34 @@
               </div>
               <small id="asset-hint">仅对新插入的图片生效，不影响已有图片链接。</small>
             </div>
+            <details id="set-image-upload-fold" class="set-fold set-image-upload">
+              <summary>本机图床自动上传（PicGo / PicList）</summary>
+              <div class="set-fold-body">
+                <div class="set-group">
+                  <label class="set-toggle" for="set-image-upload-enabled">
+                    <input id="set-image-upload-enabled" type="checkbox" aria-describedby="set-image-upload-hint">
+                    <span>
+                      <strong>自动上传新图片到本机图床（PicGo / PicList）</strong>
+                      <small id="set-image-upload-hint">开启后，已保存文档里新粘贴，或直接拖进编辑区的图片文件，会先保存到本地并显示，再在后台交给本机图床；本地副本始终保留，上传失败会继续用本地图，不会丢图。从系统资源管理器或访达直接拖入图片仍不支持，请先复制再粘贴。</small>
+                    </span>
+                  </label>
+                  <div class="set-image-upload-row">
+                    <label for="set-image-upload-port">本机服务端口</label>
+                    <input id="set-image-upload-port" type="text" inputmode="numeric" value="36677" placeholder="36677" autocomplete="off" spellcheck="false" aria-describedby="set-image-upload-port-hint set-image-upload-error">
+                    <button id="btn-image-upload-test" type="button" class="mini-btn">测试连接</button>
+                  </div>
+                  <p id="set-image-upload-port-hint" class="muted-tip">只连接本机 127.0.0.1，默认端口 36677（以 PicGo / PicList 设置里显示的服务端口为准）。</p>
+                  <p id="set-image-upload-error" class="input-error" role="alert"></p>
+                  <p id="set-image-upload-test-result" class="image-upload-test-result hidden" role="status" aria-live="polite"></p>
+                  <ul class="image-upload-notes">
+                    <li>只对之后在已保存文档里粘贴，或直接拖进编辑区的图片文件生效（从系统资源管理器或访达直接拖入图片仍不支持，请先复制再粘贴）；已有图片、未命名文档和源码模式不会上传。</li>
+                    <li>测试连接只确认本机服务有响应，不会验证图床账号，也不会触发上传；可粘贴一张图片试传。</li>
+                    <li>建议在 PicGo / PicList 里关闭“上传后自动复制链接”，否则可能覆盖你刚复制的内容。</li>
+                    <li>图片会交给本机客户端当前选中的图床，原图可能保留拍摄信息；外链图片在离线或对方禁止外链时可能无法查看或导出。</li>
+                  </ul>
+                </div>
+              </div>
+            </details>
           </section>
         </section>
 

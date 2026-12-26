@@ -16,9 +16,12 @@ import {
   buildPlatformHtml,
   buildPrintHtml,
   buildStandaloneHtml,
+  countExternalImages,
   exportDocxBytes,
   renderQuoteCard,
 } from '../publish';
+import type { LocalAssetSnapshot } from '../../ui/imageUpload';
+import { freezeLocalAssetSnapshot, ImageUploadRegistry } from '../../ui/imageUpload';
 
 it('括号公式在分屏、网页、打印、三平台与 Word 中保留数学结构', async () => {
   const md = String.raw`行内 \(x^2\)
@@ -566,7 +569,7 @@ describe('exportDocxBytes', () => {
     const md = '- 最新正文\n\n  第二段\n\n  - 子列表\n\n![图](./local.png) ![缺图](missing.png)';
     const files = unzipSync(await exportDocxBytes(md, '/docs/a.md'));
     const xml = strFromU8(files['word/document.xml']);
-    for (const text of ['最新正文', '第二段', '子列表', 'w:left="720"', '[图片未找到: 缺图]', '<w:drawing>']) expect(xml).toContain(text);
+    for (const text of ['最新正文', '第二段', '子列表', 'w:left="720"', '[图片未能嵌入]', '<w:drawing>']) expect(xml).toContain(text);
     expect(Object.keys(files).some(name => name.endsWith('.png'))).toBe(true);
   });
   it('内嵌 WebP 直接解码，转为 PNG 写入 Word，不依赖 fetch', async () => {
@@ -862,5 +865,156 @@ describe('KaTeX 严格样式收集', () => {
   it('合并全部内置样式表后仍缺少字体的，严格模式照常报错', async () => {
     addStyle('.katex{font-style:normal}');
     await expect(freshCollect()).rejects.toThrow('数学公式样式不完整');
+  });
+});
+
+describe('Word 导出图片计数与当次本地副本复用', () => {
+  const PNG_BYTES = Uint8Array.from(atob('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII='), c => c.charCodeAt(0));
+  const WEBP_BASE64 = 'UklGRiIAAABXRUJQVlA4IBYAAAAwAQCdASoBAAEADsD+JaQAA3AAAAAA';
+  const WEBP_BYTES = Uint8Array.from(atob(WEBP_BASE64), c => c.charCodeAt(0));
+
+  function stubWebpDecode() {
+    const drawImage = vi.fn();
+    const createObjectURL = vi.fn(() => 'blob:webp');
+    const revokeObjectURL = vi.fn();
+    vi.stubGlobal('URL', class extends URL {
+      static createObjectURL = createObjectURL;
+      static revokeObjectURL = revokeObjectURL;
+    });
+    vi.stubGlobal('Image', class { naturalWidth = 2; naturalHeight = 1; async decode() {} });
+    const context = vi.spyOn(HTMLCanvasElement.prototype, 'getContext').mockReturnValue({ drawImage } as unknown as CanvasRenderingContext2D);
+    const toBlob = vi.spyOn(HTMLCanvasElement.prototype, 'toBlob').mockImplementation(cb => cb(new Blob([PNG_BYTES.slice()], { type: 'image/png' })));
+    return { drawImage, createObjectURL, revokeObjectURL, context, toBlob };
+  }
+
+  it('远程拉到的 WebP 也转成 PNG 写入 Word，并统计未嵌入张数', async () => {
+    const fetch = vi.fn(async (url: string) => {
+      if (url.endsWith('.webp')) return { ok: true, arrayBuffer: async () => WEBP_BYTES.slice().buffer };
+      return { ok: false, status: 403 };
+    });
+    vi.stubGlobal('fetch', fetch);
+    const s = stubWebpDecode();
+    try {
+      const stats = { reusedLocalCount: 0, missingImageCount: 0 };
+      const files = unzipSync(await exportDocxBytes(
+        '![远程图](https://cdn.test/a.webp)\n\n![缺图](https://cdn.test/b.png)',
+        null, undefined, { stats },
+      ));
+      expect(fetch).toHaveBeenCalledTimes(2);
+      expect(stats).toEqual({ reusedLocalCount: 0, missingImageCount: 1 });
+      const xml = strFromU8(files['word/document.xml']);
+      expect(xml).toContain('<w:drawing>');
+      expect(xml).toContain('[图片未能嵌入]');
+      expect(xml).not.toContain('图片未找到');
+      expect(Object.entries(files).find(([name]) => name.endsWith('.png'))?.[1]).toEqual(PNG_BYTES);
+      expect(s.toBlob).toHaveBeenCalledWith(expect.any(Function), 'image/png');
+      expect(s.createObjectURL).toHaveBeenCalledWith(expect.objectContaining({ type: 'image/webp' }));
+    } finally {
+      s.toBlob.mockRestore();
+      s.context.mockRestore();
+      vi.unstubAllGlobals();
+    }
+  });
+
+  it('Word 当次选择本地副本时优先复用上传前字节，校验失败退回外链', async () => {
+    const fetch = vi.fn(async () => ({ ok: true, arrayBuffer: async () => PNG_BYTES.slice().buffer }));
+    vi.stubGlobal('fetch', fetch);
+    const s = stubWebpDecode();
+    try {
+      const resolve = vi.fn(async (url: string) => (url.includes('reuse-ok')
+        ? { matched: true, mime: 'image/webp', base64: WEBP_BASE64 }
+        : { matched: false, reason: 'sha1_mismatch' }));
+      const localAssets: LocalAssetSnapshot = {
+        urls: ['https://cdn.test/reuse-ok.webp', 'https://cdn.test/reuse-fail.webp'],
+        candidates: new Map(),
+        has: (url: string) => url.includes('reuse-'),
+        resolve,
+      };
+      const stats = { reusedLocalCount: 0, missingImageCount: 0 };
+      const files = unzipSync(await exportDocxBytes(
+        '![复用](https://cdn.test/reuse-ok.webp)\n\n![退回](https://cdn.test/reuse-fail.webp)',
+        null, undefined, { localAssets, stats },
+      ));
+      expect(resolve).toHaveBeenCalledTimes(2);
+      expect(fetch).toHaveBeenCalledTimes(1);
+      expect(fetch).toHaveBeenCalledWith('https://cdn.test/reuse-fail.webp', expect.anything());
+      expect(stats).toEqual({ reusedLocalCount: 1, missingImageCount: 0 });
+      expect(Object.entries(files).find(([name]) => name.endsWith('.png'))?.[1]).toEqual(PNG_BYTES);
+      expect(s.createObjectURL).toHaveBeenCalledWith(expect.objectContaining({ type: 'image/webp' }));
+      expect(strFromU8(files['word/document.xml'])).not.toContain('图片未找到');
+    } finally {
+      s.toBlob.mockRestore();
+      s.context.mockRestore();
+      vi.unstubAllGlobals();
+    }
+  });
+
+  it('H2 Word 缺图占位绝不写入图片地址或签名查询串，无 alt 与带地址的 alt 统一回落安全说明', async () => {
+    const fetch = vi.fn(async () => ({ ok: false, status: 403 }));
+    vi.stubGlobal('fetch', fetch);
+    try {
+      const signed = 'https://cdn.example.invalid/a.png?sig=SIGNED_R1_TEST&Expires=9';
+      const alts = ['', signed, '?token=R2_QUERY', 'token=R2_TOKEN', '图注 token=R2_NOTICE&sig=R2_SIGN', '普通说明'];
+      const files = unzipSync(await exportDocxBytes(
+        alts.map(alt => `![${alt}](${signed}&token=SECRET_R1&sig=R2_SRC)`).join('\n\n'),
+        null,
+      ));
+      const xml = strFromU8(files['word/document.xml']);
+      expect(xml.match(/\[图片未能嵌入\]/g)).toHaveLength(alts.length);
+      expect(xml).not.toMatch(/R2_|普通说明|图注|token=|sig=|Expires=/);
+      expect(xml).not.toContain('SIGNED_R1_TEST');
+      expect(xml).not.toContain('SECRET_R1');
+      expect(xml).not.toContain('cdn.example.invalid');
+      expect(xml).not.toContain('?sig');
+      expect(xml).not.toContain('图片未找到');
+    } finally {
+      vi.unstubAllGlobals();
+    }
+  });
+
+  it('M4 Word 本地副本字节缓存只在当次导出内有效，下次导出重新向后端校验指纹', async () => {
+    const fetch = vi.fn(async () => ({ ok: true, arrayBuffer: async () => PNG_BYTES.slice().buffer }));
+    vi.stubGlobal('fetch', fetch);
+    try {
+      const readVerified = vi.fn(async () => ({ matched: true, mime: 'image/png', base64: 'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=' }));
+      const registry = new ImageUploadRegistry();
+      const url = 'https://cdn.test/a.png';
+      registry.add({
+        windowScoped: true, tabId: 'tab-1', docPath: '/A/A.md', loadGen: 7, nodeToken: 'n1',
+        url, relPath: 'A.assets/a.png', sha1: 'a'.repeat(40), size: 100,
+      });
+      const localAssets = freezeLocalAssetSnapshot({
+        registry, tabId: 'tab-1', docPath: '/A/A.md', loadGen: 7, markdown: `![图](${url})`, readVerified,
+      });
+      const stats = { reusedLocalCount: 0, missingImageCount: 0 };
+      await exportDocxBytes(`![图](${url})`, null, undefined, { localAssets, stats });
+      expect(readVerified).toHaveBeenCalledTimes(1);
+      expect(stats.reusedLocalCount).toBe(1);
+      // 第二次导出即使使用同一份弹窗快照，也必须重新向后端校验；同一次导出内两张同址图只校验一次
+      await exportDocxBytes(`![图](${url})\n\n![图](${url})`, null, undefined, { localAssets, stats });
+      expect(readVerified).toHaveBeenCalledTimes(2);
+      expect(stats.reusedLocalCount).toBe(2);
+      expect(fetch).not.toHaveBeenCalled();
+    } finally {
+      vi.unstubAllGlobals();
+    }
+  });
+
+  it('平台复制统计保留的外链图片张数', () => {
+    const md = '![本地](./local.png) ![外链](https://cdn.test/a.png) ![外链2](http://cdn.test/b.png)';
+    const wechat = buildPlatformHtml(md, 'wechat', 'blue');
+    expect(wechat.localImgCount).toBe(1);
+    expect(wechat.remoteImgCount).toBe(2);
+    expect(wechat.html).toContain('https://cdn.test/a.png');
+    const zhihu = buildPlatformHtml(md, 'zhihu', 'blue');
+    expect(zhihu.localImgCount).toBe(1);
+    expect(zhihu.remoteImgCount).toBe(2);
+  });
+
+  it('统计正文里需要联网的外链图片张数，不把本地和内嵌图片算进去', () => {
+    const md = '![本地](./local.png)\n\n![内嵌](data:image/png;base64,AAAA)\n\n![一](https://cdn.test/a.png)\n\n![二](http://cdn.test/b.png)';
+    expect(countExternalImages(md)).toBe(2);
+    expect(countExternalImages('![本地](./local.png)')).toBe(0);
+    expect(countExternalImages('![内嵌](data:image/png;base64,AAAA)')).toBe(0);
   });
 });

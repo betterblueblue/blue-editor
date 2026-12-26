@@ -1,7 +1,8 @@
 import { readFileSync } from 'node:fs';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import type { createBlueEditor } from '../../editor/createEditor';
-import type { AppSettings } from '../../services/bridge';
+import type { AppSettings, ImageUploadResult, SavedAssetForUpload } from '../../services/bridge';
+import type { ImageUploadController } from '../imageUpload';
 import { $ } from '../dom';
 
 const rawIndex = readFileSync('index.html', 'utf8');
@@ -191,7 +192,10 @@ async function boot(settings: AppSettings = {}, opts: BootOptions = {}) {
   const win = window as unknown as {
     __blueV1?: {
       editor: ReturnType<typeof createBlueEditor>;
+      imageUpload: ImageUploadController;
       openSettingsDialog: (tab?: string) => Promise<void>;
+      openPublishDialog: (tab?: string) => void;
+      openFileByPath: (path: string) => Promise<unknown>;
       openCmdPalette: (query?: string) => void;
       getMarkdown: () => string;
     };
@@ -1258,5 +1262,700 @@ describe('Windows 双击打开方式设置', () => {
     await flush();
     expect(write).toHaveBeenCalledWith('/notes/a.md', expect.stringContaining('自动保存仍可用'), 'LF', expect.objectContaining({ saveMode: 'auto' }));
     expect(read).toHaveBeenCalled();
+  });
+});
+
+describe('本机图床自动上传（PicGo / PicList）设置与主流程联动', () => {
+  it('开启要等后端保存成功才生效，写入失败保持关闭并提示；关闭立刻通知队列作废', async () => {
+    const { app, saveSettings, prefs } = await boot();
+    const onChange = vi.spyOn(app.imageUpload, 'onSettingsChanged');
+    await app.openSettingsDialog('writing');
+    const fold = document.getElementById('set-image-upload-fold') as HTMLDetailsElement;
+    expect(fold.open).toBe(false);
+    expect(box('set-image-upload-enabled').checked).toBe(false);
+    expect(box('set-image-upload-port').value).toBe('36677');
+    saveSettings.mockClear();
+
+    saveSettings.mockRejectedValueOnce(new Error('写入失败'));
+    toggle('set-image-upload-enabled', true);
+    await flush();
+    expect(saveSettings).toHaveBeenCalledWith({ imageUploadEnabled: true, imageUploadPort: 36677 });
+    expect(prefs.imageUploadEnabled).not.toBe(true);
+    expect(box('set-image-upload-enabled').checked).toBe(false);
+    expect($('toast').textContent).toBe('没能保存设置，请重试');
+    expect(onChange).not.toHaveBeenCalled();
+
+    toggle('set-image-upload-enabled', true);
+    await flush();
+    expect(prefs.imageUploadEnabled).toBe(true);
+    expect(box('set-image-upload-enabled').checked).toBe(true);
+    expect(fold.open).toBe(true);
+    expect(onChange).toHaveBeenCalledTimes(1);
+
+    toggle('set-image-upload-enabled', false);
+    await flush();
+    expect(prefs.imageUploadEnabled).toBe(false);
+    expect(saveSettings).toHaveBeenLastCalledWith({ imageUploadEnabled: false });
+    expect(onChange).toHaveBeenCalledTimes(2);
+    expect(box('set-image-upload-enabled').checked).toBe(false);
+  });
+
+  it('H3 端口输入非法时阻止开启并保留错误提示与 aria-invalid；合法时开关与端口一起保存成功后才生效', async () => {
+    const { app, saveSettings, prefs } = await boot();
+    await app.openSettingsDialog('writing');
+    saveSettings.mockClear();
+    const port = box('set-image-upload-port');
+    const toggleEl = box('set-image-upload-enabled');
+    port.value = '65536';
+    port.dispatchEvent(new Event('input'));
+    toggle('set-image-upload-enabled', true);
+    await flush();
+    expect(saveSettings).not.toHaveBeenCalled();
+    expect(prefs.imageUploadEnabled).not.toBe(true);
+    expect(toggleEl.checked).toBe(false);
+    expect(port.value).toBe('65536');
+    expect(port.getAttribute('aria-invalid')).toBe('true');
+    expect($('set-image-upload-error').textContent).toContain('1024 到 65535');
+
+    // 清空或浮点同样不能开启
+    for (const bad of ['', '36677.5', 'abc']) {
+      port.value = bad;
+      port.dispatchEvent(new Event('input'));
+      toggle('set-image-upload-enabled', true);
+      await flush();
+      expect(saveSettings).not.toHaveBeenCalled();
+      expect(toggleEl.checked).toBe(false);
+      expect(port.getAttribute('aria-invalid')).toBe('true');
+    }
+
+    // 改成合法端口后开启：开关与端口一起写入后端，保存成功后才在内存生效
+    port.value = '36678';
+    port.dispatchEvent(new Event('input'));
+    expect(port.getAttribute('aria-invalid')).toBe('false');
+    saveSettings.mockRejectedValueOnce(new Error('写入失败'));
+    toggle('set-image-upload-enabled', true);
+    await flush();
+    expect(saveSettings).toHaveBeenLastCalledWith({ imageUploadEnabled: true, imageUploadPort: 36678 });
+    expect(prefs.imageUploadEnabled).not.toBe(true);
+    expect(toggleEl.checked).toBe(false);
+    expect(port.value).toBe('36678');
+
+    toggle('set-image-upload-enabled', true);
+    await flush();
+    expect(saveSettings).toHaveBeenLastCalledWith({ imageUploadEnabled: true, imageUploadPort: 36678 });
+    expect(prefs.imageUploadEnabled).toBe(true);
+    expect(prefs.imageUploadPort).toBe(36678);
+    expect(toggleEl.checked).toBe(true);
+    expect(port.value).toBe('36678');
+  });
+
+  async function editUploadPort() {
+    const { app, saveSettings } = await boot({ imageUploadEnabled: false, imageUploadPort: 36683 });
+    await app.openSettingsDialog('writing');
+    saveSettings.mockClear();
+    $<HTMLDetailsElement>('set-image-upload-fold').open = true;
+    const port = box('set-image-upload-port');
+    const checkbox = box('set-image-upload-enabled');
+    port.focus();
+    port.value = '36684';
+    port.dispatchEvent(new Event('input', { bubbles: true }));
+    const leavePort = () => {
+      port.blur();
+      port.dispatchEvent(new Event('change', { bubbles: true }));
+    };
+    const config = () => app.imageUpload['opts'].getSettings();
+    return { app, port, checkbox, saveSettings, leavePort, config };
+  }
+
+  it.each(['立即拒绝', '延迟拒绝', '成功', '滑出取消'])('改端口后直接点击开启上传，保存结果为%s', async result => {
+    const { port, checkbox, saveSettings, leavePort, config } = await editUploadPort();
+    const target = result === '延迟拒绝' || result === '滑出取消' ? checkbox.labels![0] : checkbox;
+    let rejectSave!: (error: Error) => void;
+    if (result === '立即拒绝') saveSettings.mockRejectedValueOnce(new Error('写入失败'));
+    if (result === '延迟拒绝') {
+      saveSettings.mockImplementationOnce(() => new Promise<void>((_, reject) => { rejectSave = reject; }));
+    }
+    target.dispatchEvent(new MouseEvent('mousedown', { bubbles: true }));
+    leavePort();
+    await flush();
+    expect(saveSettings).not.toHaveBeenCalled();
+    const cancelled = result === '滑出取消';
+    (cancelled ? document.body : target).dispatchEvent(new MouseEvent('mouseup', { bubbles: true }));
+    if (!cancelled) target.click(); // 原生点击自动触发开关 change
+    if (result === '延迟拒绝') {
+      expect(checkbox.disabled).toBe(true);
+      expect(config().enabled).toBe(false);
+      await vi.advanceTimersByTimeAsync(20);
+      rejectSave(new Error('写入失败'));
+    }
+    await vi.advanceTimersByTimeAsync(1);
+    expect(checkbox.disabled).toBe(false);
+    expect(port.value).toBe('36684');
+    if (cancelled) {
+      expect(saveSettings.mock.calls).toEqual([[{ imageUploadPort: 36684 }]]);
+      expect(config()).toMatchObject({ enabled: false, port: 36684 });
+      return;
+    }
+    expect(saveSettings.mock.calls).toEqual([[{ imageUploadEnabled: true, imageUploadPort: 36684 }]]);
+    const enabled = result === '成功';
+    expect(checkbox.checked).toBe(enabled);
+    expect(config()).toMatchObject({ enabled, port: enabled ? 36684 : 36683 });
+    if (!enabled) expect($('set-image-upload-error').textContent).toContain('保存失败');
+  });
+
+  it.each(['同步抛错', '立即拒绝', '延迟拒绝'])('Tab 离开端口框保存%s后，点击开启只使用未保存的新端口', async mode => {
+    const { port, checkbox, saveSettings, leavePort, config } = await editUploadPort();
+    let rejectSave!: (error: Error) => void;
+    if (mode === '同步抛错') saveSettings.mockImplementationOnce(() => { throw new Error('写入失败'); });
+    else if (mode === '立即拒绝') saveSettings.mockRejectedValueOnce(new Error('写入失败'));
+    else saveSettings.mockImplementationOnce(() => new Promise<void>((_, reject) => { rejectSave = reject; }));
+    port.dispatchEvent(new KeyboardEvent('keydown', { key: 'Tab', bubbles: true }));
+    leavePort();
+    if (mode === '延迟拒绝') {
+      expect(checkbox.disabled).toBe(true);
+      checkbox.click();
+      toggle('set-image-upload-enabled', true);
+      expect(checkbox.checked).toBe(false);
+      expect(port.value).toBe('36684');
+      rejectSave(new Error('写入失败'));
+    }
+    await flush();
+    expect(config()).toMatchObject({ enabled: false, port: 36683 });
+    expect(port.value).toBe('36684');
+    expect($('set-image-upload-error').textContent).toContain('保存失败');
+    checkbox.click();
+    await flush();
+    expect(saveSettings.mock.calls).toEqual([[{ imageUploadPort: 36684 }], [{ imageUploadEnabled: true, imageUploadPort: 36684 }]]);
+    expect(config()).toMatchObject({ enabled: true, port: 36684 });
+  });
+
+  it('端口只接受 1024～65535 整数，保存失败保留输入，重开设置回显已保存端口', async () => {
+    const { app, saveSettings, prefs } = await boot();
+    const onChange = vi.spyOn(app.imageUpload, 'onSettingsChanged');
+    await app.openSettingsDialog('writing');
+    saveSettings.mockClear();
+    const port = box('set-image-upload-port');
+    for (const bad of ['80', '70000', 'abc', '36677.5', '']) {
+      port.value = bad;
+      port.dispatchEvent(new Event('change'));
+      await flush();
+      expect($('set-image-upload-error').textContent).toContain('1024 到 65535');
+      expect(port.getAttribute('aria-invalid')).toBe('true');
+    }
+    expect(saveSettings).not.toHaveBeenCalled();
+    expect(onChange).not.toHaveBeenCalled();
+
+    port.value = '36678';
+    port.dispatchEvent(new Event('input'));
+    expect($('set-image-upload-error').textContent).toBe('');
+    port.dispatchEvent(new Event('change'));
+    await flush();
+    expect(saveSettings).toHaveBeenCalledWith({ imageUploadPort: 36678 });
+    expect(prefs.imageUploadPort).toBe(36678);
+    expect(port.value).toBe('36678');
+    expect(onChange).toHaveBeenCalledTimes(1);
+
+    saveSettings.mockRejectedValueOnce(new Error('写入失败'));
+    port.value = '40000';
+    port.dispatchEvent(new Event('change'));
+    await flush();
+    expect(prefs.imageUploadPort).toBe(36678);
+    expect(port.value).toBe('40000');
+    expect($('toast').textContent).toBe('没能保存端口，仍使用原来的端口');
+    $<HTMLDialogElement>('settings-dialog').close();
+    await app.openSettingsDialog('writing');
+    expect(port.value).toBe('36678');
+    expect($('set-image-upload-error').textContent).toBe('');
+    expect(onChange).toHaveBeenCalledTimes(1);
+  });
+
+  it.each(['65536', '36682'])('旧心跳回包不覆盖新输入的端口 %s 或校验状态', async value => {
+    const { app, runtime, saveSettings } = await boot({ imageUploadPort: 36681 }, { tauri: true });
+    let finish!: () => void;
+    const probe = vi.spyOn(runtime.bridge, 'testImageUploadConnection').mockImplementation(() =>
+      new Promise((resolve, reject) => {
+        finish = () => value === '65536' ? resolve({ ok: true, code: 'alive', message: '' }) : reject(new Error('超时'));
+      }));
+    await app.openSettingsDialog('writing');
+    saveSettings.mockClear();
+    const btn = $<HTMLButtonElement>('btn-image-upload-test');
+    const port = box('set-image-upload-port');
+    btn.click();
+    expect(probe).toHaveBeenCalledWith(36681);
+    expect(btn.disabled).toBe(true);
+    port.value = value;
+    port.dispatchEvent(new Event('input'));
+    expect(btn.disabled).toBe(false);
+    finish();
+    await flush();
+    expect(port.value).toBe(value);
+    expect(port.getAttribute('aria-invalid')).toBe(String(value === '65536'));
+    expect($('set-image-upload-test-result').textContent).toBe('');
+    box('set-image-upload-enabled').click();
+    await flush();
+    if (value === '65536') {
+      expect(saveSettings).not.toHaveBeenCalled();
+      expect(box('set-image-upload-enabled').checked).toBe(false);
+    } else {
+      expect(saveSettings).toHaveBeenCalledTimes(1);
+      expect(saveSettings).toHaveBeenCalledWith({ imageUploadEnabled: true, imageUploadPort: 36682 });
+    }
+  });
+
+  it.each([36677, 36678])('损坏配置回显关闭，单独保存端口 %i 不会开启上传', async parsed => {
+    const { app, prefs, saveSettings } = await boot({ imageUploadEnabled: true, imageUploadPort: 'bad' as unknown as number });
+    await app.openSettingsDialog('writing');
+    saveSettings.mockClear();
+    const port = box('set-image-upload-port');
+    const toggleEl = box('set-image-upload-enabled');
+    expect(toggleEl.checked).toBe(false);
+    expect(port.value).toBe('36677');
+    port.value = String(parsed);
+    port.dispatchEvent(new Event('change'));
+    await flush();
+    const patch = { imageUploadEnabled: false, imageUploadPort: parsed };
+    expect(saveSettings).toHaveBeenCalledWith(patch);
+    expect(prefs).toMatchObject(patch);
+    expect(toggleEl.checked).toBe(false);
+    toggleEl.click();
+    await flush();
+    expect(saveSettings).toHaveBeenLastCalledWith({ imageUploadEnabled: true, imageUploadPort: parsed });
+  });
+
+  it('测试连接按结果给出清晰提示，只调用心跳测试而不触发上传', async () => {
+    const { app, runtime } = await boot({}, { tauri: true });
+    const probe = vi.spyOn(runtime.bridge, 'testImageUploadConnection')
+      .mockResolvedValueOnce({ ok: true, code: 'alive', message: '' })
+      .mockResolvedValueOnce({ ok: false, code: 'connection_refused', message: '' })
+      .mockResolvedValueOnce({ ok: false, code: 'timeout', message: '' })
+      .mockResolvedValueOnce({ ok: false, code: 'incompatible', message: '' })
+      .mockResolvedValueOnce({ ok: false, code: 'network_error', message: '' });
+    const upload = vi.spyOn(runtime.bridge, 'uploadImageTicket');
+    await app.openSettingsDialog('writing');
+    const btn = $<HTMLButtonElement>('btn-image-upload-test');
+    const result = $('set-image-upload-test-result');
+    const click = async () => { btn.click(); await flush(); };
+    await click();
+    expect(probe).toHaveBeenLastCalledWith(36677);
+    expect(result.classList.contains('is-ok')).toBe(true);
+    expect(result.textContent).toContain('连接成功');
+    expect(result.textContent).toContain('尚未验证图床账号');
+    await click();
+    expect(result.classList.contains('is-error')).toBe(true);
+    expect(result.textContent).toContain('没有连上');
+    await click();
+    expect(result.textContent).toContain('连接超时');
+    await click();
+    expect(result.textContent).toContain('不是 PicGo 或 PicList');
+    await click();
+    expect(result.textContent).toContain('测试连接失败');
+    expect(upload).not.toHaveBeenCalled();
+
+    box('set-image-upload-port').value = '999';
+    await click();
+    expect(probe).toHaveBeenCalledTimes(5);
+    expect(result.textContent).toContain('1024 到 65535');
+  });
+
+  it('配置读取失败时本机图床开关保持关闭且不可操作，不写入设置', async () => {
+    const { app, saveSettings, runtime } = await boot({}, { realSettings: true, settingsFail: true });
+    expect(runtime.wasSettingsLoadFailed()).toBe(true);
+    await app.openSettingsDialog('writing');
+    const toggleEl = box('set-image-upload-enabled');
+    expect(toggleEl.checked).toBe(false);
+    expect(toggleEl.disabled).toBe(true);
+    expect(box('set-image-upload-port').disabled).toBe(true);
+    expect($<HTMLButtonElement>('btn-image-upload-test').disabled).toBe(true);
+    expect($('set-image-upload-hint').textContent).toContain('设置读取失败');
+    saveSettings.mockClear();
+    toggle('set-image-upload-enabled', true);
+    await flush();
+    expect(saveSettings).not.toHaveBeenCalled();
+    expect(toggleEl.checked).toBe(false);
+  });
+
+  it('已保存的开启状态重新打开设置中心时回显并展开折叠区', async () => {
+    const { app } = await boot({ imageUploadEnabled: true, imageUploadPort: 36690 });
+    await app.openSettingsDialog('writing');
+    expect(box('set-image-upload-enabled').checked).toBe(true);
+    expect(box('set-image-upload-port').value).toBe('36690');
+    expect((document.getElementById('set-image-upload-fold') as HTMLDetailsElement).open).toBe(true);
+  });
+
+  it('主流程：粘贴图片后自动上传并回填外链，发布弹窗可选用刚上传的本地副本', async () => {
+    const loadable = class {
+      onload: (() => void) | null = null;
+      onerror: (() => void) | null = null;
+      naturalWidth = 10;
+      naturalHeight = 10;
+      set src(_value: string) { queueMicrotask(() => this.onload?.()); }
+    };
+    vi.stubGlobal('Image', loadable);
+    const { app, runtime } = await boot(
+      { imageUploadEnabled: true, imageUploadPort: 36677 },
+      { desktop: true, tauri: true, contents: { '/docs/a.md': '原文\n' } },
+    );
+    const saveForUpload = vi.spyOn(runtime.bridge, 'saveAssetForUpload').mockResolvedValue({
+      relPath: 'a.assets/p.png', mime: 'image/png', size: 3, sha1: 'a'.repeat(40), uploadTicket: 'ticket-1', skipReason: null,
+    });
+    const upload = vi.spyOn(runtime.bridge, 'uploadImageTicket').mockResolvedValue({ ok: true, url: 'https://cdn.example.com/p.png' });
+    vi.spyOn(runtime.bridge, 'readVerifiedLocalAsset').mockResolvedValue({ matched: true, mime: 'image/png', base64: 'iVBORw0KGgo=' });
+    await app.openFileByPath('/docs/a.md');
+    await flush();
+    const view = app.editor.editor.view;
+    const file = { name: 'p.png', type: 'image/png', arrayBuffer: async () => new Uint8Array([1, 2, 3]).buffer };
+    const event = { clipboardData: { files: [file] }, preventDefault: vi.fn() } as unknown as ClipboardEvent;
+    view.props.handlePaste!.call(view, view, event, undefined!);
+    await app.editor.waitForImages();
+    await flush(20);
+    expect(saveForUpload).toHaveBeenCalledWith('/docs/a.md', 'p.png', new Uint8Array([1, 2, 3]), {
+      assetDirMode: 'per-doc', assetDirName: 'assets', requestTicket: true,
+    });
+    expect(upload).toHaveBeenCalledWith('ticket-1', 36677);
+    expect(app.getMarkdown()).toContain('![p.png](https://cdn.example.com/p.png)');
+    expect(app.imageUpload.getPendingCount()).toBe(0);
+
+    // 打开导出弹窗：能识别本次刚上传的本地副本，供 Word 与长图当次选择；默认不预选，必须由用户当次明确选择
+    app.openPublishDialog('export');
+    await flush();
+    expect(document.getElementById('docx-local-copy-choice')?.classList.contains('hidden')).toBe(false);
+    expect(document.getElementById('docx-local-copy-label')?.textContent).toBe('本次会话刚上传的 1 张图片：使用上传前的本地图片');
+    expect($<HTMLInputElement>('docx-local-copy-option-local').checked).toBe(false);
+    expect($<HTMLInputElement>('docx-local-copy-option-remote').checked).toBe(false);
+    expect($<HTMLButtonElement>('btn-export-docx').disabled).toBe(true);
+    $<HTMLDialogElement>('publish-dialog').close();
+  });
+});
+
+describe('R1 本机图床并发、改名、另存与分屏回归（主流程）', () => {
+  class LoadableImage {
+    onload: (() => void) | null = null;
+    onerror: (() => void) | null = null;
+    naturalWidth = 10;
+    naturalHeight = 10;
+    set src(_value: string) { queueMicrotask(() => this.onload?.()); }
+  }
+  const imageFile = (name = 'p.png') => ({ name, type: 'image/png', arrayBuffer: async () => new Uint8Array([1, 2, 3]).buffer });
+  const saved = (name: string, ticket: string | null): SavedAssetForUpload => ({
+    relPath: `a.assets/${name}`, mime: 'image/png', size: 3, sha1: 'a'.repeat(40), uploadTicket: ticket, skipReason: null,
+  });
+  function pasteImage(app: { editor: ReturnType<typeof createBlueEditor> }, name = 'p.png') {
+    const view = app.editor.editor.view;
+    const event = { clipboardData: { files: [imageFile(name)] }, preventDefault: vi.fn() } as unknown as ClipboardEvent;
+    return view.props.handlePaste!.call(view, view, event, undefined!);
+  }
+
+  it('H4 改端口在写入后端之前立即递增编号、作废旧批次并暂停新请求；保存成功后新端口生效', async () => {
+    vi.stubGlobal('Image', LoadableImage);
+    const { app, runtime, saveSettings, prefs } = await boot(
+      { imageUploadEnabled: true, imageUploadPort: 36677 },
+      { desktop: true, tauri: true, contents: { '/docs/a.md': '原文\n' } },
+    );
+    await app.openFileByPath('/docs/a.md');
+    await flush();
+    const saveForUpload = vi.spyOn(runtime.bridge, 'saveAssetForUpload')
+      .mockImplementation(async (_docPath, name) => saved(name, `ticket-${name}`));
+    const saveAsset = vi.spyOn(runtime.bridge, 'saveAsset').mockResolvedValue('a.assets/3.png');
+    const discard = vi.spyOn(runtime.bridge, 'discardImageUploadTickets').mockResolvedValue(undefined);
+    const pendingUploads: Array<{ ticket: string; port: number; resolve: (r: ImageUploadResult) => void }> = [];
+    const upload = vi.spyOn(runtime.bridge, 'uploadImageTicket').mockImplementation((ticket, port) => new Promise(res => {
+      pendingUploads.push({ ticket, port: port!, resolve: res });
+    }));
+
+    pasteImage(app, '1.png');
+    await app.editor.waitForImages();
+    await flush(20);
+    pasteImage(app, '2.png');
+    await app.editor.waitForImages();
+    await flush(20);
+    expect(upload).toHaveBeenCalledTimes(1);
+    expect(pendingUploads[0]).toMatchObject({ ticket: 'ticket-1.png', port: 36677 });
+    expect(app.imageUpload.getPendingCount()).toBe(2);
+
+    await app.openSettingsDialog('writing');
+    let resolveSettings!: () => void;
+    saveSettings.mockImplementationOnce(() => new Promise<void>(res => { resolveSettings = res; }));
+    const port = box('set-image-upload-port');
+    port.value = '36678';
+    port.dispatchEvent(new Event('change'));
+    await flush();
+    expect(saveSettings).toHaveBeenLastCalledWith({ imageUploadPort: 36678 });
+    // 后端写入还挂着：旧队列已立即作废、排队凭据已丢弃、新请求暂停
+    expect(app.imageUpload.getPendingCount()).toBe(0);
+    expect(discard).toHaveBeenCalledWith(['ticket-2.png']);
+    pasteImage(app, '3.png');
+    await app.editor.waitForImages();
+    await flush(20);
+    expect(saveForUpload).toHaveBeenCalledTimes(2);
+    expect(saveAsset).toHaveBeenCalledTimes(1);
+    expect(upload).toHaveBeenCalledTimes(1);
+    // 旧的在途请求迟到返回不会改稿
+    pendingUploads[0].resolve({ ok: true, url: 'https://cdn.example.com/1.png' });
+    await flush(20);
+    expect(app.getMarkdown()).not.toContain('cdn.example.com/1.png');
+    expect(app.getMarkdown()).toContain('a.assets/1.png');
+    // 保存成功：新端口生效，提示改为“正在上传的图片将继续使用本地地址”
+    resolveSettings();
+    await flush(20);
+    expect(prefs.imageUploadPort).toBe(36678);
+    expect($('toast').textContent).toBe('已改用端口 36678，正在上传的图片将继续使用本地地址');
+    pasteImage(app, '4.png');
+    await app.editor.waitForImages();
+    await flush(20);
+    expect(pendingUploads[pendingUploads.length - 1]).toMatchObject({ ticket: 'ticket-4.png', port: 36678 });
+  });
+
+  it('H4 点击关闭上传立即作废旧批次；挂起的本地保存返回旧凭据不会上传', async () => {
+    vi.stubGlobal('Image', LoadableImage);
+    const { app, runtime, prefs } = await boot(
+      { imageUploadEnabled: true, imageUploadPort: 36677 },
+      { desktop: true, tauri: true, contents: { '/docs/a.md': '原文\n' } },
+    );
+    await app.openFileByPath('/docs/a.md');
+    await flush();
+    let resolveSave!: (v: SavedAssetForUpload) => void;
+    vi.spyOn(runtime.bridge, 'saveAssetForUpload').mockImplementationOnce(() => new Promise(res => { resolveSave = res; }));
+    const upload = vi.spyOn(runtime.bridge, 'uploadImageTicket');
+    const discard = vi.spyOn(runtime.bridge, 'discardImageUploadTickets').mockResolvedValue(undefined);
+    pasteImage(app, 'p.png');
+    await flush(5);
+    expect(resolveSave).toBeTruthy();
+    await app.openSettingsDialog('writing');
+    toggle('set-image-upload-enabled', false);
+    await flush();
+    expect(prefs.imageUploadEnabled).toBe(false);
+    toggle('set-image-upload-enabled', true);
+    await flush();
+    expect(prefs.imageUploadEnabled).toBe(true);
+    resolveSave(saved('p.png', 'ticket-p'));
+    expect(await app.editor.waitForImages()).toBe(true);
+    await flush(20);
+    expect(upload).not.toHaveBeenCalled();
+    expect(discard).toHaveBeenCalledWith(['ticket-p']);
+    expect(app.getMarkdown()).toContain('a.assets/p.png');
+  });
+
+  it('H4 关闭标签时先标记关闭态，挂起的本地保存返回凭据不会送入上传队列', async () => {
+    vi.stubGlobal('Image', LoadableImage);
+    const { app, runtime } = await boot(
+      { imageUploadEnabled: true, imageUploadPort: 36677 },
+      { desktop: true, tauri: true, contents: { '/docs/a.md': '原文\n' } },
+    );
+    await app.openFileByPath('/docs/a.md');
+    await flush();
+    let resolveSave!: (v: SavedAssetForUpload) => void;
+    vi.spyOn(runtime.bridge, 'saveAssetForUpload').mockImplementationOnce(() => new Promise(res => { resolveSave = res; }));
+    const upload = vi.spyOn(runtime.bridge, 'uploadImageTicket');
+    const discard = vi.spyOn(runtime.bridge, 'discardImageUploadTickets').mockResolvedValue(undefined);
+    pasteImage(app, 'p.png');
+    await flush(5);
+    closeShortcut();
+    await flush(5);
+    // 关闭流程正在等待本地插图完成；此时本地保存才返回旧凭据
+    expect(upload).not.toHaveBeenCalled();
+    resolveSave(saved('p.png', 'ticket-closing'));
+    await flush(30);
+    expect(upload).not.toHaveBeenCalled();
+    expect(discard).toHaveBeenCalledWith(['ticket-closing']);
+    // 插图本身已完成但凭据作废；关闭被新插入的图片打断，标签保留且正文只有本地图片
+    expect($<HTMLDialogElement>('confirm-dialog').open).toBe(false);
+    expect(document.querySelectorAll('.tab-item')).toHaveLength(2);
+    expect(document.querySelector('.tab-item.active .tab-title')?.textContent).toBe('a.md');
+    expect(app.getMarkdown()).toContain('a.assets/p.png');
+    expect(app.getMarkdown()).not.toContain('cdn.example.com');
+    expect(app.imageUpload.getPendingCount()).toBe(0);
+  });
+
+  it('H4 关闭窗口先标记全部标签关闭态，挂起的本地保存返回凭据被丢弃不上传', async () => {
+    vi.stubGlobal('Image', LoadableImage);
+    const { app, runtime, requestClose } = await boot(
+      { imageUploadEnabled: true, imageUploadPort: 36677 },
+      { desktop: true, tauri: true, contents: { '/docs/a.md': '原文\n' } },
+    );
+    await app.openFileByPath('/docs/a.md');
+    await flush();
+    let resolveSave!: (v: SavedAssetForUpload) => void;
+    vi.spyOn(runtime.bridge, 'saveAssetForUpload').mockImplementationOnce(() => new Promise(res => { resolveSave = res; }));
+    const upload = vi.spyOn(runtime.bridge, 'uploadImageTicket');
+    const discard = vi.spyOn(runtime.bridge, 'discardImageUploadTickets').mockResolvedValue(undefined);
+    pasteImage(app, 'p.png');
+    await flush(5);
+    const closing = requestClose();
+    await flush(5);
+    resolveSave(saved('p.png', 'ticket-window'));
+    await flush(30);
+    expect(upload).not.toHaveBeenCalled();
+    expect(discard).toHaveBeenCalledWith(['ticket-window']);
+    expect($<HTMLDialogElement>('confirm-dialog').open).toBe(true);
+    $('confirm-btn-cancel').click();
+    await closing;
+    await flush(20);
+    expect(app.getMarkdown()).toContain('a.assets/p.png');
+  });
+
+  it('H6 文件改名后再改回原名：加载代数递增、任务与记录作废，迟到回包不改稿也不增记录', async () => {
+    vi.stubGlobal('Image', LoadableImage);
+    const { imageUploadRegistry } = await import('../imageUpload');
+    imageUploadRegistry.clear();
+    const { app, runtime } = await boot(
+      { imageUploadEnabled: true, imageUploadPort: 36677, sidebarPane: 'files' },
+      { desktop: true, tauri: true, contents: { '/ws/a.md': '原文\n' } },
+    );
+    let fileName = 'a.md';
+    vi.spyOn(runtime.bridge, 'listDir').mockImplementation(async dir => ({
+      path: dir, dirs: [], files: dir === '/ws' ? [{ name: fileName, path: `/ws/${fileName}` }] : [],
+    }));
+    vi.spyOn(runtime.bridge, 'renameItem').mockImplementation(async (_from, nextName) => {
+      fileName = nextName;
+      return `/ws/${nextName}`;
+    });
+    vi.spyOn(runtime.bridge, 'watchFile').mockResolvedValue(undefined);
+    vi.spyOn(runtime.bridge, 'unwatchFile').mockResolvedValue(undefined);
+    vi.spyOn(runtime.bridge, 'syncWatchedDirs').mockResolvedValue({ watched: [], failed: [] });
+    vi.spyOn(runtime.bridge, 'statFileFingerprint').mockResolvedValue({ exists: true, fingerprint: 'a', diskBytes: 10, tooLarge: false });
+    await (app as unknown as { setWorkspaceDir: (dir: string) => Promise<void> }).setWorkspaceDir('/ws');
+    await flush(30);
+    await app.openFileByPath('/ws/a.md');
+    await flush(30);
+    expect(app.getMarkdown()).toContain('原文');
+
+    vi.spyOn(runtime.bridge, 'saveAssetForUpload').mockImplementation(async (_docPath, name) => saved(name, `ticket-${name}`));
+    const pendingUploads: Array<{ ticket: string; resolve: (r: ImageUploadResult) => void }> = [];
+    vi.spyOn(runtime.bridge, 'uploadImageTicket').mockImplementation(ticket => new Promise(res => {
+      pendingUploads.push({ ticket, resolve: res });
+    }));
+
+    // 第一张完成上传并登记记录
+    pasteImage(app, '1.png');
+    await app.editor.waitForImages();
+    await flush(20);
+    pendingUploads[0].resolve({ ok: true, url: 'https://cdn.example.com/1.png' });
+    await flush(20);
+    expect(app.getMarkdown()).toContain('![1.png](https://cdn.example.com/1.png)');
+    expect(imageUploadRegistry.size).toBe(1);
+
+    // 第二张在途时把文件改成 b.md 再改回 a.md
+    pasteImage(app, '2.png');
+    await app.editor.waitForImages();
+    await flush(20);
+    expect(pendingUploads.map(u => u.ticket)).toEqual(['ticket-1.png', 'ticket-2.png']);
+    expect(app.imageUpload.getPendingCount()).toBe(1);
+    const genBefore = app.editor.getDocumentGeneration();
+    const renameTo = async (from: string, to: string) => {
+      const li = $('file-tree').querySelector<HTMLElement>(`li[data-path="/ws/${from}"]`)!;
+      expect(li).toBeTruthy();
+      li.dispatchEvent(new MouseEvent('contextmenu', { bubbles: true, clientX: 10, clientY: 10 }));
+      $('tree-context-menu').querySelector<HTMLButtonElement>('[data-tree-act="rename"]')!.click();
+      const input = $('file-tree').querySelector<HTMLInputElement>('.tree-inline-input')!;
+      expect(input).toBeTruthy();
+      input.value = to;
+      input.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', bubbles: true }));
+      await flush(40);
+    };
+    await renameTo('a.md', 'b.md');
+    expect(fileName).toBe('b.md');
+    expect(app.editor.getDocumentGeneration()).toBeGreaterThan(genBefore);
+    expect(app.imageUpload.getPendingCount()).toBe(0);
+    expect(imageUploadRegistry.size).toBe(0);
+    await renameTo('b.md', 'a.md');
+    expect(fileName).toBe('a.md');
+    const genAfter = app.editor.getDocumentGeneration();
+    expect(genAfter).toBeGreaterThan(genBefore);
+
+    // 改回原名后放行迟到回包：绝不改稿，也不新增记录
+    pendingUploads[1].resolve({ ok: true, url: 'https://cdn.example.com/2.png' });
+    await flush(30);
+    expect(app.getMarkdown()).not.toContain('cdn.example.com/2.png');
+    expect(app.getMarkdown()).toContain('a.assets/2.png');
+    expect(imageUploadRegistry.size).toBe(0);
+    expect(app.imageUpload.getPendingCount()).toBe(0);
+  });
+
+  it('H8 跨目录另存为且正文含本地相对图片时先提醒：取消不写盘，确认后才写盘', async () => {
+    const { app, runtime, write } = await boot(
+      { autoSave: false },
+      { desktop: true, tauri: true, contents: { '/docs/a.md': '# 标题\n\n![图](a.assets/p.png)\n' } },
+    );
+    await app.openFileByPath('/docs/a.md');
+    await flush(20);
+    vi.spyOn(runtime.bridge, 'listDir').mockResolvedValue({ path: '/', dirs: [], files: [] });
+    const pick = vi.spyOn(runtime.bridge, 'pickSaveFile').mockResolvedValue('/other/b.md');
+    const saveAs = () => window.dispatchEvent(new KeyboardEvent('keydown', { key: 's', ctrlKey: true, shiftKey: true }));
+
+    saveAs();
+    await flush(10);
+    expect($<HTMLDialogElement>('confirm-dialog').open).toBe(true);
+    expect($('confirm-title').textContent).toBe('另存到其他文件夹？');
+    expect($('confirm-message').textContent).toContain('/docs');
+    expect($('confirm-message').textContent).toContain('不会自动复制或搬走');
+    expect($('confirm-btn-primary').textContent).toBe('仍然另存');
+    $('confirm-btn-cancel').click();
+    await flush(30);
+    expect(write).not.toHaveBeenCalled();
+    expect(document.querySelector('.tab-item.active .tab-title')?.textContent).toBe('a.md');
+
+    saveAs();
+    await flush(10);
+    expect($<HTMLDialogElement>('confirm-dialog').open).toBe(true);
+    $('confirm-btn-primary').click();
+    await flush(40);
+    expect(write).toHaveBeenCalledWith('/other/b.md', expect.stringContaining('![图](a.assets/p.png)'), 'LF', expect.objectContaining({ saveMode: 'manual' }));
+    expect(document.querySelector('.tab-item.active .tab-title')?.textContent).toBe('b.md');
+
+    // 同目录另存为不需要提醒
+    write.mockClear();
+    pick.mockResolvedValue('/other/c.md');
+    // 当前文档路径已是 /other/b.md，另存到 /other/c.md 与原文同一目录：直接写入
+    saveAs();
+    await flush(40);
+    expect($<HTMLDialogElement>('confirm-dialog').open).toBe(false);
+    expect(write).toHaveBeenCalledWith('/other/c.md', expect.stringContaining('![图](a.assets/p.png)'), 'LF', expect.objectContaining({ saveMode: 'manual' }));
+  });
+
+  it('M1 分屏左侧正常写作同步右栏期间不丢回填，同步结束后自动复核并换成外链', async () => {
+    vi.stubGlobal('Image', LoadableImage);
+    const { app, runtime } = await boot(
+      { imageUploadEnabled: true, imageUploadPort: 36677 },
+      { desktop: true, tauri: true, contents: { '/docs/a.md': '原文\n' } },
+    );
+    await app.openFileByPath('/docs/a.md');
+    await flush(20);
+    $('btn-split').click();
+    await flush(20);
+    expect($('pub-pane-image')).toBeTruthy();
+    vi.spyOn(runtime.bridge, 'saveAssetForUpload').mockImplementation(async (_docPath, name) => saved(name, `ticket-${name}`));
+    const pendingUploads: Array<{ ticket: string; resolve: (r: ImageUploadResult) => void }> = [];
+    vi.spyOn(runtime.bridge, 'uploadImageTicket').mockImplementation(ticket => new Promise(res => {
+      pendingUploads.push({ ticket, resolve: res });
+    }));
+    pasteImage(app, '1.png');
+    await app.editor.waitForImages();
+    await flush(20);
+    pasteImage(app, '2.png');
+    await app.editor.waitForImages();
+    await flush(20);
+    // 队列串行：只有第一张已提交，第二张在排队
+    expect(pendingUploads.map(u => u.ticket)).toEqual(['ticket-1.png']);
+    const view = app.editor.editor.view;
+    const before = view.state.doc;
+
+    // 左侧富文本继续正常打字 → 右栏源码同步短暂挂起（pendingSplit side 0）
+    app.editor.editor.commands.insertContent('后续输入');
+    expect(view.state.doc).not.toBe(before);
+    pendingUploads[0].resolve({ ok: true, url: 'https://cdn.example.com/1.png' });
+    // 先让微任务走完（此时右栏同步尚未结束，回填被延后而不是作废），再推进时间让同步完成后自动复核
+    await flush(1);
+    await tick(60);
+    await tick(60);
+    expect($('toast').textContent).toBe('');
+    expect(app.getMarkdown()).toContain('![1.png](https://cdn.example.com/1.png)');
+    // 第一张完成后队列继续提交第二张
+    expect(pendingUploads.map(u => u.ticket)).toEqual(['ticket-1.png', 'ticket-2.png']);
+    pendingUploads[1].resolve({ ok: true, url: 'https://cdn.example.com/2.png' });
+    await tick(60);
+    await tick(60);
+    expect(app.getMarkdown()).toContain('![2.png](https://cdn.example.com/2.png)');
+    expect(app.imageUpload.getPendingCount()).toBe(0);
+    expect($('toast').textContent).toContain('已上传 2 张图片');
   });
 });

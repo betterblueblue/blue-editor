@@ -5,6 +5,7 @@ import { collectStrictKatexCss } from './publish';
 import { embedArticleDiagramSvgs } from './mermaidExport';
 import { builtinDiagramTheme } from './mermaidTheme';
 import { prepareArticleImages } from './articleImageAssets';
+import type { LocalAssetSnapshot } from '../ui/imageUpload';
 import { migrateSkinId, type SkinId } from '../styles/skins';
 // @ts-ignore Vite ?raw 导入把样式表作为字符串内联
 import baseCss from './articleImage.css?raw';
@@ -22,6 +23,8 @@ export interface ArticleImageSnapshot {
   markdown: string;
   softLineBreaks: boolean;
   skin: string;
+  /** 当次导出冻结的本地副本候选表；只在用户选择“使用上传前的本地图片”时带上 */
+  localAssets?: LocalAssetSnapshot;
 }
 
 export interface ArticleImageHighlighter {
@@ -34,6 +37,10 @@ export interface ArticleImageBuildResult {
   body: string;
   css: string;
   warnings: string[];
+  /** 实际复用了几张上传前的本地副本 */
+  reusedLocalCount: number;
+  /** 最终有几张图片以占位文字代替 */
+  failedImageCount: number;
 }
 
 const MAX_MARKDOWN_BYTES = 2_000_000;
@@ -632,6 +639,8 @@ export async function buildArticleImage(
   try {
     let diagramFailed = 0;
     let assetWarnings: string[] = [];
+    let reusedLocalCount = 0;
+    let failedImageCount = 0;
     try {
       if (signal?.aborted) throw abortError();
       const [diagramResult, assetResult] = await Promise.all([
@@ -645,10 +654,13 @@ export async function buildArticleImage(
           docPath: snapshot.filePath ?? null,
           contentWidth,
           signal: controller.signal,
+          localAssets: snapshot.localAssets,
         }),
       ]);
       diagramFailed = diagramResult.failed;
       assetWarnings = assetResult.warnings;
+      reusedLocalCount = assetResult.reusedLocalCount;
+      failedImageCount = assetResult.failedCount;
     } catch (error) {
       controller.abort();
       if (signal?.aborted) throw abortError();
@@ -658,6 +670,8 @@ export async function buildArticleImage(
 
     if (diagramFailed > 0) warnings.push(`有 ${diagramFailed} 张图表未生成，已保留源码`);
     warnings.push(...assetWarnings);
+    if (reusedLocalCount > 0) warnings.push(`已复用 ${reusedLocalCount} 张上传前的本地副本`);
+    if (failedImageCount > 0) warnings.push(`共有 ${failedImageCount} 张图片未能嵌入，已保留占位`);
 
     highlightCodeBlocks(content, highlighter);
 
@@ -681,7 +695,7 @@ export async function buildArticleImage(
     if (encoder.encode(body).length + encoder.encode(css).length > MAX_RENDER_BYTES) {
       throw new Error('正文与样式合计超过 24 MB 上限，请精简后再导出');
     }
-    return { width, body, css, warnings };
+    return { width, body, css, warnings, reusedLocalCount, failedImageCount };
   } finally {
     signal?.removeEventListener('abort', onExternalAbort);
   }

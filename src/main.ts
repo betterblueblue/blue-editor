@@ -27,7 +27,7 @@ import {
   clampSidebarPreference, normalizeOutlineDock, normalizeSidebarPane, resolveOutlineDock, sidebarDragPreference,
   type OutlineDock, type SidebarPane, type SidebarOptions,
 } from './ui/sidebarState';
-import { editorJsonToMarkdown, matchSourceBlocks, renderSplitPreview, serializeWithLines, type PreviewAnchor } from './services/markdown';
+import { editorJsonToMarkdown, markdownToCleanHtml, matchSourceBlocks, renderSplitPreview, serializeWithLines, type PreviewAnchor } from './services/markdown';
 import { attachSplitResizer, createSplitScroll } from './ui/splitScroll';
 import { prepareSplitDiagrams, type SplitDiagrams } from './ui/splitDiagrams';
 import { checkDiagramDate, scheduleDiagramThemeRead } from './services/mermaidTheme';
@@ -108,6 +108,7 @@ import {
   initPublishDialog,
   openPublishDialog,
   printCurrentDocument,
+  recapturePublishSnapshot,
   refreshPublishLineBreaks,
 } from './ui/publishDialog';
 import {
@@ -138,6 +139,10 @@ import {
   openUpdateDialog,
 } from './ui/updateDialog';
 import { initNativeFileDrop } from './ui/nativeFileDrop';
+import {
+  createImageUploadController, imageUploadRegistry, resolveImageUploadConfig, setActiveImageUploadController,
+  type ImageUploadController,
+} from './ui/imageUpload';
 import { openProjectRepo, presentToast } from './ui/projectShare';
 import { basename, dirname, isSamePath, isSameWindowsExternalPath, resolveLocalPath } from './ui/paths';
 import type { DocTab as BaseTab } from './ui/types';
@@ -291,6 +296,8 @@ type DocTab = SyncTab & {
 let tabs: DocTab[] = [];
 let isClosingWindow = false;
 let closingTab: DocTab | null = null;
+/** 正在关闭中的标签 id 集合：标签或窗口进入关闭态后，阻止并发中的本地保存把新凭据送入上传队列 */
+const closingTabIds = new Set<string>();
 let fileChanges = 0;
 const draftWrites = new Set<Promise<void>>();
 let activeTabId = '';
@@ -500,6 +507,22 @@ function getActiveTab(): DocTab | null {
 
 // ---------- 初始化编辑器 ----------
 const getSoftLineBreaks = () => settings.softLineBreaks !== false;
+let imageUploadCtrl: ImageUploadController | null = null;
+const getImageUploadConfig = () => ({
+  ...resolveImageUploadConfig(settings, wasSettingsLoadFailed()),
+  epoch: imageUploadCtrl?.getConfigEpoch() ?? 0,
+  pending: imageUploadCtrl?.isConfigPending() ?? false,
+});
+const tabUploadBlocked = (tab: DocTab): boolean =>
+  Boolean(tab.externalBlocked || tab.externalChange || isExternalProbePending(tab) || hasPendingHtml(tab));
+const canUploadImageNow = (): boolean => {
+  const tab = getActiveTab();
+  if (!tab || isClosingWindow || closingTab || closingTabIds.has(tab.id) || restoringDrafts) return false;
+  if (usesSource() || tab.largeFileMode) return false;
+  // 右侧源码有未同步编辑时不上传；左侧富文本正常输入不算
+  if (pendingSplit?.side === 1 || rightOnly) return false;
+  return !tabUploadBlocked(tab);
+};
 const blueEd = createBlueEditor({
   getSoftLineBreaks,
   element: $('editor-mount'),
@@ -509,6 +532,20 @@ const blueEd = createBlueEditor({
   bubbleBarEl: $('bubble-bar'),
   getDocPath: () => getActiveTab()?.path || null,
   getTabId: () => activeTabId,
+  getImageUploadConfig,
+  canUploadImage: canUploadImageNow,
+  onImagesReadyForUpload: (items) => {
+    const ctrl = imageUploadCtrl;
+    const blocked = items.some(item => closingTabIds.has(item.tabId) || closingTab?.id === item.tabId);
+    if (!ctrl || isClosingWindow || blocked) {
+      // 标签已进入关闭态或队列不可用：不进入上传队列，丢弃凭据并撤销待传锚点
+      blueEd.dropImageUploadAnchors(items.map(item => item.token));
+      void bridge.discardImageUploadTickets(items.map(item => item.ticket)).catch(() => {});
+      return;
+    }
+    ctrl.enqueue(items);
+  },
+  onUploadAnchorsLost: (lost) => { imageUploadCtrl?.onAnchorLost(lost); },
   onLargePaste: text => handleLargePaste(text),
   onLargeCandidate(markdown, before) {
     if (!isLargeDocument(markdown)) return false;
@@ -535,6 +572,49 @@ const blueEd = createBlueEditor({
   onOpenLink: (href) => void handleOpenLink(href),
   onToast: message => showToast(errorText(message)),
 });
+
+imageUploadCtrl = createImageUploadController({
+  registry: imageUploadRegistry,
+  getSettings: () => resolveImageUploadConfig(settings, wasSettingsLoadFailed()),
+  getActiveTabId: () => activeTabId,
+  getDocPath: (tabId) => tabs.find(tab => tab.id === tabId)?.path ?? null,
+  getLoadGen: () => blueEd.getDocumentGeneration(),
+  canApplyToTab: (tabId, docPath, loadGen) => {
+    if (isClosingWindow || closingTab || closingTabIds.has(tabId) || restoringDrafts) return false;
+    if (activeTabId !== tabId) return false;
+    const tab = getActiveTab();
+    if (!tab || tab.id !== tabId || tab.path !== docPath) return false;
+    if (usesSource(tab) || tab.largeFileMode) return false;
+    // 右侧源码有未同步编辑时拦截回填；左侧富文本正在同步右栏由 isApplyDeferred 延后复核
+    if (pendingSplit?.side === 1 || rightOnly) return false;
+    if (tabUploadBlocked(tab)) return false;
+    if (loadGen !== blueEd.getDocumentGeneration()) return false;
+    return true;
+  },
+  isApplyDeferred: (tabId, docPath, loadGen) => {
+    if (isClosingWindow || closingTab || closingTabIds.has(tabId) || restoringDrafts) return false;
+    if (activeTabId !== tabId) return false;
+    const tab = getActiveTab();
+    if (!tab || tab.id !== tabId || tab.path !== docPath) return false;
+    if (usesSource(tab) || tab.largeFileMode) return false;
+    if (tabUploadBlocked(tab)) return false;
+    if (loadGen !== blueEd.getDocumentGeneration()) return false;
+    // 只有左侧富文本正在同步右栏这种短暂状态才延后；右侧源码未同步编辑仍由 canApplyToTab 拦截
+    return pendingSplit?.side === 0 && pendingSplit.tabId === tabId;
+  },
+  isComposing: () => isComposing(),
+  applySrc: (token, expectedSrc, url) => blueEd.applyImageUploadSrc(token, expectedSrc, url),
+  getAnchor: (token) => blueEd.getImageUploadAnchor(token),
+  dropAnchor: (tokens) => blueEd.dropImageUploadAnchors(tokens),
+  showToast,
+});
+setActiveImageUploadController(imageUploadCtrl);
+
+/** 标签关闭/重载/切源码/改名另存/外部刷新时，作废该标签的待上传任务与本地副本记录 */
+function invalidateImageUploadsForTab(tabId: string): void {
+  imageUploadCtrl?.invalidateTab(tabId);
+  imageUploadRegistry.removeByTab(tabId);
+}
 
 const splitScroll = createSplitScroll(['wysiwyg-scroll', 'source-editor', 'split-source', 'split-preview'].map(id => $(id)), blueEd.cancelScroll);
 // 同时清除两侧的大纲跳转高亮：DOM 侧（分屏预览标题 / 源码色带）与所见即所得编辑器内的临时装饰
@@ -934,6 +1014,7 @@ initPublishDialog({
   getFallbackSkin: () => settings.skin,
   showToast,
   highlighter: lowlight,
+  getLoadGen: () => blueEd.getDocumentGeneration(),
 });
 
 initHistoryDialog({
@@ -943,6 +1024,9 @@ initHistoryDialog({
   onRestored: (content, tabId, docPath) => {
     const tab = getActiveTab();
     if (isClosingWindow || !tab || tab.id !== tabId || tab.path !== docPath) throw new Error('当前文档已切换');
+    // 时光机恢复会整篇换稿：作废旧图片上传任务与本地副本记录
+    invalidateImageUploadsForTab(tab.id);
+    blueEd.invalidateImages();
     cache.delete(tab.id);
     if (isLargeDocument(content)) return applyLargeEdit(tab, content);
     const revision = tab.editRevision;
@@ -1055,6 +1139,13 @@ initFileTree({
   showConfirmDialog,
   retainWatch,
   releaseWatch,
+  onTabsRenamed: (affected) => {
+    for (const tab of affected) {
+      // 改名后旧路径的上传任务、凭据与会话记录全部作废；活动标签同步递增加载代数并重置待传节点锚点
+      invalidateImageUploadsForTab(tab.id);
+      if (tab === getActiveTab()) blueEd.invalidateImages({ bumpLoadGen: true });
+    }
+  },
   revealSearchHit: (term, line) => revealSearchHit(term, line, usesSource() ? getCurrentMarkdown() : getActiveTab()?.content ?? ''),
   onUserWorkspaceChange: () => { workspaceUserManaged = true; },
   isInteractionBlocked: () => baseInteractionBlocked(),
@@ -1116,6 +1207,9 @@ initSettingsDialog({
       .catch(() => showToast('没能保存设置，请重试'));
     showToast(on ? '关闭最后一个标签页时将直接退出应用' : '关闭最后一个标签页后会新建空白文档');
   },
+  onImageUploadChange: () => imageUploadCtrl?.onSettingsChanged(),
+  onImageUploadChangeStart: (kind) => imageUploadCtrl?.beginConfigChange(kind),
+  onImageUploadChangeEnd: () => imageUploadCtrl?.endConfigChange(),
   getSettings: () => settings,
   showToast,
   getEditorFontSize: () => editorFontSize,
@@ -2111,6 +2205,8 @@ function isolateEditorDuringSwitch(): void {
   syncOutlineDock();
 }
 function showActiveTab(tab: DocTab, scrollTop: number, preserve = false, sizeHint?: number, loadedMs?: number) {
+  // 每次挂载/重载都重建编辑器状态，旧的上传任务与本地副本记录随之作废
+  invalidateImageUploadsForTab(tab.id);
   clearJumpHighlights();
   if (outlineScrollTab !== tab.id) {
     outlineScrollTab = tab.id;
@@ -2269,6 +2365,7 @@ function activateTab(id: string, opts?: ActivateTabOpts): void {
     invalidateExternalReload(previous);
     forgetTree(previous);
   }
+  if (previous) invalidateImageUploadsForTab(previous.id);
   invalidateExternalReload(tab);
   clearView();
   activeTabId = id;
@@ -2398,7 +2495,10 @@ async function closeTab(id: string): Promise<void> {
   const { changed } = guard;
   let exitAfterClose = false;
   closingTab = tab;
+  closingTabIds.add(tab.id);
   stopAuto(tab);
+  // 关闭标签时作废仍在进行的上传回填，网络任务不阻塞关闭
+  invalidateImageUploadsForTab(tab.id);
   try {
     if (!await blueEd.waitForImages()) return showToast('图片未插入，已取消关闭');
     if (getActiveTab() === tab) syncActiveTabContent();
@@ -2421,6 +2521,7 @@ async function closeTab(id: string): Promise<void> {
     exitAfterClose = false;
     showToast('没能完成保存，已取消关闭');
   } finally {
+    closingTabIds.delete(tab.id);
     closingTab = null;
     if (tabs.includes(tab)) scheduleAuto(tab);
     wakeDeferred();
@@ -2519,6 +2620,7 @@ function removeTab(tab: DocTab, opts: { createBlankIfEmpty?: boolean } = {}) {
   forgetPendingHistoryPath(tab.path);
   tabs.splice(curIdx, 1);
   releaseTab(tab);
+  invalidateImageUploadsForTab(id);
   clearTabDraft(tab);
   void releaseWatch(tab.path);
   // 原活动页已移除，下一目标页真正挂载前先隔离编辑器，避免输入落入无归属的旧内容
@@ -2801,6 +2903,9 @@ async function prepareExit(install?: () => Promise<void>, opts: { lastTabClosed?
   }
   if (!flushSplit()) return;
   isClosingWindow = true;
+  // 关闭窗口优先保稿：标记全部标签进入关闭态，作废所有在途与排队的图片上传，绝不等待网络任务
+  for (const tab of tabs) closingTabIds.add(tab.id);
+  imageUploadCtrl?.cancelAll();
   const winDesktop = isWindowsDesktop();
   // 后台旧会话恢复尚未完成就退出：记下原恢复计划；若用户期间亲手改过工作区，退出前要把当前会话安全写回
   const interruptedRestorePlan = backgroundRestore?.pending || backgroundInterruptedByExit ? backgroundPlan : null;
@@ -2892,6 +2997,7 @@ async function prepareExit(install?: () => Promise<void>, opts: { lastTabClosed?
     if (!destroyed) {
       $('shell').inert = false;
       isClosingWindow = false;
+      closingTabIds.clear();
       if (cleared) for (const tab of discarded) if (tab.dirty) saveDraftNow(tab);
       tabs.forEach(scheduleAuto);
       if (winDesktop) {
@@ -2960,6 +3066,22 @@ async function readSaveTarget(path: string, tab?: DocTab): Promise<ReadFileResp 
     if (isMissingFileError(err)) return null;
     throw err;
   }
+}
+
+/** 正文里是否包含使用相对路径的本地图片（另存到其他文件夹时这些图片仍留在原目录） */
+function hasLocalRelativeImageRefs(markdown: string): boolean {
+  if (!markdown || typeof document === 'undefined') return false;
+  const host = document.createElement('div');
+  host.innerHTML = markdownToCleanHtml(markdown, { renderMath: false, softLineBreaks: false });
+  let found = false;
+  host.querySelectorAll('img[src]').forEach((img) => {
+    if (found) return;
+    const src = (img.getAttribute('src') || '').trim();
+    // 带协议（data/http/https/asset/file 等）、盘符绝对路径以及以斜杠开头的路径都不算相对路径
+    if (!src || /^[a-z][a-z\d+.-]*:/i.test(src) || /^[\\/]/.test(src)) return;
+    found = true;
+  });
+  return found;
 }
 
 function flagSaveConflict(tab: DocTab, missing: boolean) {
@@ -3060,6 +3182,18 @@ async function saveTab(tab: DocTab, trigger: SaveTrigger): Promise<boolean> {
     if (!commitHtml()) return false;
     syncActiveTabContent();
   }
+  // 跨目录另存为且正文含本地相对路径图片：写入前明确提醒原图不会自动搬动，并允许取消
+  if (oldPath && !isSamePath(dirname(targetPath), dirname(oldPath)) && hasLocalRelativeImageRefs(tab.content)) {
+    const choice = await showConfirmDialog({
+      title: '另存到其他文件夹？',
+      message: `正文里的本地图片用的是相对位置，另存到其他文件夹后，这些图片仍留在原来的文件夹「${dirname(oldPath)}」，不会自动复制或搬走，新位置的文档可能无法显示这些图片。`,
+      primaryText: '仍然另存',
+      cancelText: '取消',
+    });
+    if (choice !== 'primary') return false;
+    if ((initialActive && getActiveTab() !== tab) || !tabs.includes(tab) || tab.fileBusy || oldPath !== tab.path || sequence !== tab.externalEventSeq ||
+        (getActiveTab() === tab && (composing || blueEd.editor.view.composing))) return false;
+  }
   const { editRevision, content, currentDoc } = tab;
   const bytes = outputBytes(content, eol);
   const protectedWrite = tab.largeFileMode || bytes >= LARGE_FILE_BYTES;
@@ -3105,6 +3239,9 @@ async function saveTab(tab: DocTab, trigger: SaveTrigger): Promise<boolean> {
   tab.path = targetPath;
   tab.title = basename(targetPath);
   if (oldPath !== targetPath) {
+    // 另存为换了文档路径：旧路径下的上传任务与本地副本记录全部作废，加载代数同步递增
+    invalidateImageUploadsForTab(tab.id);
+    if (getActiveTab() === tab) blueEd.invalidateImages({ bumpLoadGen: true });
     // 另存为换路径：一并清掉标签上属于旧路径的提示与阻塞，重置本轮记录，再按新路径核对
     tab.externalChange = null;
     tab.externalBlocked = false;
@@ -3376,6 +3513,9 @@ function bindSplitPreviewLinks(): void {
 // ---------- 源码模式与左右分屏 ----------
 function applyDiskVersion(raw: SyncTab, file: ReadFileResp, manual: boolean, before: string, scrollTop = 0, silent = false) {
   const tab = raw as DocTab, active = tab === getActiveTab();
+  // 外部刷新/手动加载磁盘版本后，旧的上传任务与本地副本记录立即作废
+  invalidateImageUploadsForTab(tab.id);
+  if (active) blueEd.invalidateImages();
   const old = { ...tab, content: before, scrollTop: active ? scrollTop : tab.scrollTop };
   const large = isLargeDocument(file.content, file.diskBytes);
   const redraw = active && (tab.largeFileMode !== large || before !== file.content || hasPendingHtml(tab));
@@ -4290,12 +4430,10 @@ function bindEvents(): void {
     if (settings.splitSyncScroll) syncSplitPane();
   });
 
-  // 发布弹窗内整理中文排版（保留快捷键 Ctrl+Shift+T 与命令面板入口，整理后立即刷新发布预览）
+  // 发布弹窗内整理中文排版（保留快捷键 Ctrl+Shift+T 与命令面板入口，整理后重新采集快照并刷新发布预览）
   $('btn-cn-fix').addEventListener('click', () => {
     runCnTypography();
-    if ($<HTMLDialogElement>('publish-dialog').open) {
-      $('pub-platform').dispatchEvent(new Event('change'));
-    }
+    if ($<HTMLDialogElement>('publish-dialog').open) recapturePublishSnapshot();
   });
   $('btn-focus').addEventListener('click', () => setFocusMode(!focusMode));
   $('btn-soft-line-breaks').addEventListener('click', () => setSoftLineBreaks(!getSoftLineBreaks()));
@@ -5547,6 +5685,8 @@ async function bootstrap(): Promise<void> {
     syncSubscriptionsDisposed = true;
     cancelWindowRecheck();
     disposeFileTree();
+    imageUploadCtrl?.dispose();
+    setActiveImageUploadController(null);
     stopFileEvents();
     stopDirEvents();
   };
@@ -5628,6 +5768,7 @@ async function bootstrap(): Promise<void> {
   // 暴露便捷调试句柄用于性能测速与自动化回归验证
   (window as unknown as Record<string, unknown>).__blueV1 = {
     editor: blueEd,
+    imageUpload: imageUploadCtrl,
     openFileByPath,
     handleOpenLink,
     setWorkspaceDir,

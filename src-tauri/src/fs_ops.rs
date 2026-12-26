@@ -163,7 +163,7 @@ pub async fn write_text_file(
     .map_err(|e| format!("保存文件任务异常: {e}"))?
 }
 
-fn is_link(meta: &fs::Metadata) -> bool {
+pub(crate) fn is_link(meta: &fs::Metadata) -> bool {
     #[cfg(windows)]
     {
         use std::os::windows::fs::MetadataExt;
@@ -1003,23 +1003,20 @@ pub fn delete_item(path: String) -> Result<(), String> {
     }
 }
 
-#[tauri::command]
-pub fn save_asset(
-    doc_path: String,
-    file_name: String,
-    bytes: Vec<u8>,
-    asset_dir_mode: Option<String>,
-    asset_dir_name: Option<String>,
-) -> Result<String, String> {
-    let doc = Path::new(&doc_path);
-    let dir = match asset_dir_mode.as_deref() {
+/// 解析并准备文档对应的图片目录，沿用按文档分开或共用目录的既有校验规则。
+pub(crate) fn resolve_asset_dir(
+    doc: &Path,
+    asset_dir_mode: Option<&str>,
+    asset_dir_name: Option<&str>,
+) -> Result<PathBuf, String> {
+    match asset_dir_mode {
         None | Some("per-doc") => {
             let dir = assets_dir_of(doc);
             fs::create_dir_all(&dir).map_err(|e| format!("创建图片目录失败: {e}"))?;
-            dir
-        },
+            Ok(dir)
+        }
         Some("shared") => {
-            let name = validate_shared_asset_dir_name(asset_dir_name.as_deref())?;
+            let name = validate_shared_asset_dir_name(asset_dir_name)?;
             let dir = doc.parent().ok_or("文档路径无效")?.join(name);
             match fs::create_dir(&dir) {
                 Ok(()) => (),
@@ -1030,14 +1027,26 @@ pub fn save_asset(
             if is_link(&meta) || !meta.is_dir() {
                 return Err("共用图片目录必须是普通文件夹，不能是链接或联接点".into());
             }
-            dir
+            Ok(dir)
         }
-        _ => return Err("未知的图片目录模式".into()),
-    };
+        _ => Err("未知的图片目录模式".into()),
+    }
+}
+
+#[tauri::command]
+pub fn save_asset(
+    doc_path: String,
+    file_name: String,
+    bytes: Vec<u8>,
+    asset_dir_mode: Option<String>,
+    asset_dir_name: Option<String>,
+) -> Result<String, String> {
+    let doc = Path::new(&doc_path);
+    let dir = resolve_asset_dir(doc, asset_dir_mode.as_deref(), asset_dir_name.as_deref())?;
     write_asset(&dir, &file_name, &bytes, now_ms())
 }
 
-fn write_asset(dir: &Path, file_name: &str, bytes: &[u8], ts: u64) -> Result<String, String> {
+pub(crate) fn write_asset(dir: &Path, file_name: &str, bytes: &[u8], ts: u64) -> Result<String, String> {
     let safe: String = file_name
         .chars()
         .map(|c| {

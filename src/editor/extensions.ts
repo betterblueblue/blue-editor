@@ -1004,9 +1004,8 @@ export const ResizableImage = Image.extend<ImageOptions & { getDocPath?: () => s
           window.removeEventListener('mouseup', onUp);
           const pos = typeof getPos === 'function' ? getPos() : null;
           if (pos !== null) {
-            editor.view.dispatch(
-              editor.state.tr.setNodeMarkup(pos, undefined, { ...currentNode.attrs, width: String(finalW) })
-            );
+            // 只改 width 属性，不整节点替换：异步回填外链后再撤销缩放，不会把 src 滚回旧本地路径
+            editor.view.dispatch(editor.state.tr.setNodeAttribute(pos, 'width', String(finalW)));
           }
         };
         window.addEventListener('mousemove', onMove);

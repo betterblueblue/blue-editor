@@ -5532,3 +5532,159 @@ dialog::backdrop {
 @media (prefers-reduced-motion: reduce) {
   .doc-loading-spinner { animation: none; }
 }
+
+/* ---------- 本机图床自动上传（设置中心折叠区 / 发布导出当次选择 / 上传中轻提示） ---------- */
+.set-image-upload > summary {
+  font-weight: 600;
+}
+.set-fold-body .set-image-upload-row {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 8px;
+  margin-top: 10px;
+}
+.set-image-upload-row label {
+  font-size: 12.5px;
+  color: var(--ui-text2);
+}
+.set-image-upload-row input[type="text"] {
+  width: 96px;
+  height: 30px;
+  padding: 0 9px;
+  font-variant-numeric: tabular-nums;
+  letter-spacing: 0.02em;
+}
+.set-image-upload-row input[aria-invalid="true"] {
+  border-color: var(--ui-danger);
+}
+.set-image-upload .muted-tip {
+  margin: 8px 0 0;
+}
+.set-image-upload .input-error {
+  margin: 6px 0 0;
+}
+.set-image-upload .input-error:empty {
+  display: none;
+}
+.image-upload-test-result {
+  margin: 8px 0 0;
+  padding: 7px 10px;
+  border: 1px solid var(--ui-border);
+  border-radius: var(--ui-radius-sm);
+  background: var(--ui-panel);
+  color: var(--ui-text2);
+  font-size: 12px;
+  line-height: 1.55;
+}
+.image-upload-test-result.is-ok {
+  border-color: color-mix(in srgb, var(--ui-success) 38%, var(--ui-border));
+  background: color-mix(in srgb, var(--ui-success) 8%, var(--ui-card));
+  color: var(--ui-text);
+}
+.image-upload-test-result.is-error {
+  border-color: color-mix(in srgb, var(--ui-danger) 38%, var(--ui-border));
+  background: color-mix(in srgb, var(--ui-danger) 8%, var(--ui-card));
+  color: var(--ui-danger);
+}
+.image-upload-notes {
+  margin: 10px 0 0;
+  padding-left: 18px;
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  font-size: 11.5px;
+  line-height: 1.6;
+  color: var(--ui-muted);
+}
+
+.pub-upload-busy {
+  margin: 0 16px 8px;
+  padding: 7px 11px;
+  border: 1px solid color-mix(in srgb, #b7791f 32%, var(--ui-border));
+  border-radius: var(--ui-radius-sm);
+  background: color-mix(in srgb, #b7791f 8%, var(--ui-card));
+  color: var(--ui-text);
+  font-size: 12px;
+  line-height: 1.5;
+}
+.pub-remote-hint {
+  margin: 0;
+  padding: 7px 11px;
+  border: 1px dashed color-mix(in srgb, #b7791f 36%, var(--ui-border));
+  border-radius: var(--ui-radius-sm);
+  background: color-mix(in srgb, #b7791f 7%, var(--ui-card));
+  color: var(--ui-text);
+  font-size: 12px;
+  line-height: 1.5;
+}
+
+.local-copy-choice {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  padding: 9px 10px;
+  border: 1px solid var(--ui-border);
+  border-radius: var(--ui-radius-md);
+  background: var(--ui-card);
+}
+.export-item .local-copy-choice {
+  background: color-mix(in srgb, var(--ui-card) 72%, var(--ui-panel));
+}
+.local-copy-hint {
+  margin: 0;
+  font-size: 12px;
+  line-height: 1.5;
+  color: var(--ui-muted);
+}
+.local-copy-opt {
+  display: flex;
+  align-items: flex-start;
+  gap: 8px;
+  cursor: pointer;
+  font-size: 12px;
+  line-height: 1.5;
+  color: var(--ui-text2);
+}
+.local-copy-opt input[type="radio"] {
+  flex: none;
+  margin: 2px 0 0;
+  accent-color: var(--ui-accent);
+}
+.local-copy-opt span {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  min-width: 0;
+}
+.local-copy-opt strong {
+  font-size: 12px;
+  font-weight: 600;
+  color: var(--ui-text);
+}
+.local-copy-opt small {
+  font-size: 11.5px;
+  line-height: 1.5;
+  color: var(--ui-muted);
+}
+
+/* 上传中的图片只用轻量装饰提示，不改正文、不移动选区 */
+.ProseMirror img.img-upload-pending,
+.ProseMirror .resizable-img-wrap.img-upload-pending {
+  outline: 2px dashed color-mix(in srgb, var(--ui-accent) 55%, transparent);
+  outline-offset: 2px;
+  border-radius: 3px;
+}
+@media (prefers-reduced-motion: no-preference) {
+  .ProseMirror img.img-upload-pending,
+  .ProseMirror .resizable-img-wrap.img-upload-pending {
+    animation: img-upload-pulse 1.4s ease-in-out infinite;
+  }
+}
+@keyframes img-upload-pulse {
+  0%, 100% { outline-color: color-mix(in srgb, var(--ui-accent) 30%, transparent); }
+  50% { outline-color: color-mix(in srgb, var(--ui-accent) 70%, transparent); }
+}
+@media (prefers-reduced-motion: reduce) {
+  .ProseMirror img.img-upload-pending { animation: none; }
+}

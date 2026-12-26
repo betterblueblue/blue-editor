@@ -206,7 +206,7 @@ it('切换取消旧图表任务，当前预览失败时按同一偏好回退，�
   await tick();
   expect(fallback.mock.calls[0][3]).toBe(false);
   expect(button.disabled).toBe(false);
-  finish({ html: '<p>旧图</p>', plain: '旧图', localImgCount: 0, refCount: 0 });
+  finish({ html: '<p>旧图</p>', plain: '旧图', localImgCount: 0, remoteImgCount: 0, refCount: 0 });
   await tick();
   expect(el('pub-preview').textContent).toContain('甲 乙');
   expect(el('pub-preview').textContent).not.toContain('旧图');

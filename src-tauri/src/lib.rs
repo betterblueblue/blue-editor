@@ -3,6 +3,7 @@
 mod article_png;
 mod common;
 mod fs_ops;
+mod image_upload;
 mod print_pdf;
 mod search;
 mod settings_themes;
@@ -50,6 +51,15 @@ pub fn run() {
         .plugin(tauri_plugin_process::init())
         .manage(OpenedFilesState::default())
         .manage(FileWatcherState::default())
+        .manage(image_upload::UploadTicketState::default())
+        .on_window_event(|window, event| {
+            // 任意窗口销毁时清空该窗口尚未消费的图片上传凭据，释放内存并让旧凭据立即失效。
+            if matches!(event, tauri::WindowEvent::Destroyed) {
+                if let Some(tickets) = window.app_handle().try_state::<image_upload::UploadTicketState>() {
+                    tickets.clear_window(window.label());
+                }
+            }
+        })
         .setup(move |app| {
             // Windows：在 setup 最前面确定固定配置根、读取已提交设置与命令行文件，尝试转发给已有窗口。
             // 转发确认后直接退出：不获取会话锁、不注册草稿、不创建 WebView。
@@ -334,15 +344,30 @@ pub fn run() {
             // 主窗口真正销毁时才释放进程级资源；可取消的关窗请求不拆监听。
             if let Some(win) = app.get_webview_window("main") {
                 let handle = app.handle().clone();
+                let window_label = win.label().to_owned();
                 win.on_window_event(move |event| {
                     if matches!(event, tauri::WindowEvent::Destroyed) {
                         if let Some(watcher) = handle.try_state::<FileWatcherState>() {
                             watcher.shutdown();
                         }
+                        if let Some(tickets) = handle.try_state::<image_upload::UploadTicketState>() {
+                            tickets.clear_window(&window_label);
+                        }
                         // Windows：窗口销毁时停止接收线程并释放登记标记（不在 CloseRequested 处理，用户可能取消）
                         #[cfg(windows)]
                         windows_open::shutdown(&handle);
                     }
+                });
+            }
+            // 清理上次异常退出可能残留的本地上传临时图片，避免堆积；放到后台线程不阻塞启动。
+            if let Ok(cache_dir) = app.path().app_cache_dir() {
+                let now = common::now_ms();
+                tauri::async_runtime::spawn_blocking(move || {
+                    image_upload::cleanup_stale_staging_files(
+                        &cache_dir,
+                        now,
+                        image_upload::STAGING_MAX_AGE_MS,
+                    );
                 });
             }
             Ok(())
@@ -362,6 +387,11 @@ pub fn run() {
             search::search_workspace,
             fs_ops::save_asset,
             fs_ops::read_image_base64,
+            image_upload::save_asset_for_upload,
+            image_upload::discard_image_upload_ticket,
+            image_upload::upload_image_ticket,
+            image_upload::test_image_upload_connection,
+            image_upload::read_verified_local_asset,
             fs_ops::classify_dropped_paths,
             snapshots::history_list,
             snapshots::history_read,
@@ -407,6 +437,10 @@ pub fn run() {
             // 退出兜底：幂等释放文件监听，迟到命令不会再次启动线程
             if let Some(watcher) = app_handle.try_state::<FileWatcherState>() {
                 watcher.shutdown();
+            }
+            // 退出前清空全部尚未消费的图片上传凭据，不让待传图片字节残留在内存里
+            if let Some(tickets) = app_handle.try_state::<image_upload::UploadTicketState>() {
+                tickets.clear_all();
             }
             #[cfg(windows)]
             windows_open::shutdown(app_handle);

@@ -3,6 +3,7 @@
 import { isAllowedImage } from './htmlSanitizer';
 import { resolveLocalPath } from '../ui/paths';
 import { bridge } from './bridge';
+import type { LocalAssetResolver, LocalAssetSnapshot } from '../ui/imageUpload';
 
 export const ARTICLE_IMAGE_LIMITS = {
   /** 单张图片像素上限（自然尺寸与输出尺寸都受限） */
@@ -22,12 +23,18 @@ export interface ArticleImagePrepareOptions {
   /** 正文内容宽度（CSS px）：桌面 720，手机 335 */
   contentWidth: number;
   signal?: AbortSignal;
+  /** 当次导出冻结的本地副本候选表；只在用户选择“使用上传前的本地图片”时传入 */
+  localAssets?: LocalAssetSnapshot;
 }
 
 export interface ArticleImagePrepareResult {
   warnings: string[];
   /** 实际保留在正文中的图片 data URI 长度合计 */
   embeddedBytes: number;
+  /** 实际复用了几张上传前的本地副本 */
+  reusedLocalCount: number;
+  /** 最终有几张图片以占位文字代替（读取失败、过大或地址不受支持） */
+  failedCount: number;
 }
 
 type SourceRef =
@@ -323,6 +330,16 @@ async function readLocalImage(localPath: string, contentWidth: number, signal?: 
   throwIfAborted(signal);
   const res = await bridge.readImageBase64(localPath);
   throwIfAborted(signal);
+  return localAssetOutcome(res, localPath, contentWidth, signal);
+}
+
+/** 把本地读取或验指纹后拿到的字节按同一套规则转为可嵌入的 data URI（体积、格式、像素上限一致） */
+async function localAssetOutcome(
+  res: { mime?: string; base64?: string } | null | undefined,
+  localPath: string | null,
+  contentWidth: number,
+  signal?: AbortSignal,
+): Promise<ImageOutcome> {
   if (!res || typeof res.base64 !== 'string' || !res.base64) return { ok: false, reason: 'failed' };
   const base64 = res.base64.replace(/\s+/g, '');
   if (!base64 || base64.length % 4 !== 0 || !/^[a-z0-9+/]+={0,2}$/i.test(base64)) return { ok: false, reason: 'failed' };
@@ -331,7 +348,7 @@ async function readLocalImage(localPath: string, contentWidth: number, signal?: 
   const mime = String(res.mime || '').split(';')[0].trim().toLowerCase();
   let head = '';
   try { head = atob(base64.slice(0, 64)).trimStart().toLowerCase(); } catch { return { ok: false, reason: 'failed' }; }
-  const looksSvg = mime === 'image/svg+xml' || /\.svg$/i.test(localPath) || head.startsWith('<svg') || head.startsWith('<?xml');
+  const looksSvg = mime === 'image/svg+xml' || (localPath !== null && /\.svg$/i.test(localPath)) || head.startsWith('<svg') || head.startsWith('<?xml');
   let bytes: Uint8Array;
   try { bytes = base64ToBytes(base64); } catch { return { ok: false, reason: 'failed' }; }
   if (looksSvg) {
@@ -396,9 +413,9 @@ export async function prepareArticleImages(
   root: ParentNode,
   opts: ArticleImagePrepareOptions,
 ): Promise<ArticleImagePrepareResult> {
-  const { docPath, contentWidth, signal } = opts;
+  const { docPath, contentWidth, signal, localAssets } = opts;
   const images = Array.from(root.querySelectorAll<HTMLImageElement>('img'));
-  if (!images.length) return { warnings: [], embeddedBytes: 0 };
+  if (!images.length) return { warnings: [], embeddedBytes: 0, reusedLocalCount: 0, failedCount: 0 };
   throwIfAborted(signal);
 
   // 先记录原始地址并剥离 src/srcset，异步处理期间不会触发任何提前请求
@@ -416,15 +433,57 @@ export async function prepareArticleImages(
   const onExternalAbort = () => { externalAborted = true; phase.abort(); };
   if (signal) signal.addEventListener('abort', onExternalAbort, { once: true });
   let phaseTimer: ReturnType<typeof setTimeout> | undefined;
+  // 本地副本字节只在本次长图渲染期间临时缓存，渲染结束或取消时立即释放，下次渲染重新向后端校验
+  const resolver: LocalAssetResolver | null = localAssets
+    ? (localAssets.createResolver
+      ? localAssets.createResolver()
+      : { resolve: (url: string) => localAssets.resolve(url), dispose: () => {} })
+    : null;
   try {
     if (signal?.aborted) throw abortError();
     phaseTimer = setTimeout(() => phase.abort(), ARTICLE_IMAGE_LIMITS.assetsTimeoutMs);
 
+    // 只有正文里只出现一次的图床外链才尝试复用本地副本（出现多次无法区分原节点）
+    const srcCounts = new Map<string, number>();
+    for (const { src } of entries) srcCounts.set(src, (srcCounts.get(src) ?? 0) + 1);
+    const reuseUrls: string[] = [];
+    for (const { ref } of entries) {
+      if (ref.kind !== 'remote' || !localAssets?.has(ref.url) || srcCounts.get(ref.url) !== 1) continue;
+      if (!reuseUrls.includes(ref.url)) reuseUrls.push(ref.url);
+    }
+
+    const runReuse = async (url: string): Promise<ImageOutcome> => {
+      try {
+        const verified = await withSignal(Promise.resolve(resolver!.resolve(url)), phase.signal);
+        if (externalAborted) throw abortError();
+        if (!verified || verified.matched !== true || typeof verified.base64 !== 'string' || !verified.base64) {
+          return { ok: false, reason: 'failed' };
+        }
+        return await withSignal(localAssetOutcome(verified, null, contentWidth, phase.signal), phase.signal);
+      } catch {
+        if (externalAborted) throw abortError();
+        return { ok: false, reason: 'failed' };
+      }
+    };
+
+    // 先在网络队列之前分流：校验通过的本地副本直接复用，失败或未命中的地址才排入网络队列
+    const reuseOutcomes = new Map<string, ImageOutcome>();
+    if (reuseUrls.length) {
+      const reuseResults = await runPool(reuseUrls, ARTICLE_IMAGE_LIMITS.networkConcurrency, async (url) => {
+        if (externalAborted || phase.signal.aborted) return [url, { ok: false, reason: 'failed' } as ImageOutcome] as const;
+        return [url, await runReuse(url)] as const;
+      });
+      for (const [url, outcome] of reuseResults) {
+        if (outcome.ok && outcome.dataUrl) reuseOutcomes.set(url, outcome);
+      }
+    }
+
     const remoteTasks = new Map<string, string>();
     const localTasks = new Map<string, string>();
     for (const { ref } of entries) {
-      if (ref.kind === 'remote') remoteTasks.set(`remote:${ref.url}`, ref.url);
-      else if (ref.kind === 'local') localTasks.set(`local:${ref.path}`, ref.path);
+      if (ref.kind === 'remote') {
+        if (!reuseOutcomes.has(ref.url)) remoteTasks.set(`remote:${ref.url}`, ref.url);
+      } else if (ref.kind === 'local') localTasks.set(`local:${ref.path}`, ref.path);
     }
 
     const runRemote = async (url: string): Promise<ImageOutcome> => {
@@ -465,6 +524,7 @@ export async function prepareArticleImages(
     let localFailed = 0;
     let oversized = 0;
     let invalid = 0;
+    let reusedLocalCount = 0;
     for (const { img, src, ref } of entries) {
       const alt = (img.getAttribute('alt') || '').trim();
       const placeholder = () => replaceWithPlaceholder(img, alt || '图片未加载');
@@ -484,7 +544,8 @@ export async function prepareArticleImages(
         continue;
       }
       const key = ref.kind === 'remote' ? `remote:${ref.url}` : `local:${ref.path}`;
-      const outcome = outcomes.get(key) ?? { ok: false, reason: 'failed' };
+      const reused = ref.kind === 'remote' ? reuseOutcomes.get(ref.url) : undefined;
+      const outcome = reused ?? outcomes.get(key) ?? { ok: false, reason: 'failed' };
       if (!outcome.ok || !outcome.dataUrl) {
         if (outcome.reason === 'too-large') oversized += 1;
         else if (ref.kind === 'remote') remoteFailed += 1;
@@ -499,6 +560,7 @@ export async function prepareArticleImages(
       }
       img.setAttribute('src', outcome.dataUrl);
       usedBytes += outcome.dataUrl.length;
+      if (reused) reusedLocalCount += 1;
     }
 
     const warnings: string[] = [];
@@ -506,8 +568,10 @@ export async function prepareArticleImages(
     if (localFailed > 0) warnings.push(`有 ${localFailed} 张本地图片未能读取，已保留占位`);
     if (oversized > 0) warnings.push(`有 ${oversized} 张图片过大，已保留占位`);
     if (invalid > 0) warnings.push(`有 ${invalid} 张图片地址不受支持，已保留占位`);
-    return { warnings, embeddedBytes: usedBytes };
+    const failedCount = remoteFailed + localFailed + oversized + invalid;
+    return { warnings, embeddedBytes: usedBytes, reusedLocalCount, failedCount };
   } finally {
+    resolver?.dispose();
     if (phaseTimer !== undefined) clearTimeout(phaseTimer);
     signal?.removeEventListener('abort', onExternalAbort);
   }

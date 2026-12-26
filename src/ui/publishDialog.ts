@@ -10,12 +10,20 @@ import {
   buildPrintHtml,
   buildStandaloneHtml,
   copyRichHtml,
+  countExternalImages,
   exportDocxBytes,
   renderQuoteCard,
   type PublishPlatform,
   type PublishThemeKey,
+  type WordExportStats,
 } from '../services/publish';
 import type { ArticleImageHighlighter, ArticleImageSnapshot } from '../services/articleImage';
+import {
+  freezeLocalAssetSnapshot,
+  getPendingImageUploads,
+  subscribeImageUploadPending,
+  type LocalAssetSnapshot,
+} from './imageUpload';
 import { SKINS, migrateSkinId, type SkinId } from '../styles/skins';
 import { $ } from './dom';
 import {
@@ -46,6 +54,8 @@ export interface PublishDialogDeps {
   showToast: (msg: string) => void;
   /** 已有代码高亮实例，供长图导出复用 */
   highlighter?: ArticleImageHighlighter | null;
+  /** 当前编辑器的文档加载代数，用于冻结本次导出可复用的本地副本 */
+  getLoadGen?: () => number;
 }
 
 let deps: PublishDialogDeps | null = null;
@@ -104,8 +114,72 @@ function currentPersistedSkin(): string {
   return migrateSkinId(persisted || live || 'porcelain');
 }
 
+type LocalCopyChoice = 'local' | 'remote';
+// 只在本次打开发布弹窗期间有效，不写入任何全局设置；有本地副本候选时默认保持未选择，等用户当次明确选择
+let docxLocalCopyChoice: LocalCopyChoice | null = null;
+let aimgLocalCopyChoice: LocalCopyChoice | null = null;
+let uploadPendingSubscribed = false;
+
+function resetLocalCopyChoices(): void {
+  docxLocalCopyChoice = null;
+  aimgLocalCopyChoice = null;
+}
+
+function syncLocalCopyRadios(): void {
+  document.querySelectorAll<HTMLInputElement>('input[name="docx-local-copy"]').forEach((input) => {
+    input.checked = docxLocalCopyChoice !== null && input.value === docxLocalCopyChoice;
+  });
+  document.querySelectorAll<HTMLInputElement>('input[name="aimg-local-copy"]').forEach((input) => {
+    input.checked = aimgLocalCopyChoice !== null && input.value === aimgLocalCopyChoice;
+  });
+}
+
+function hasLocalCopyCandidates(doc: { localAssets?: LocalAssetSnapshot }): boolean {
+  return (doc.localAssets?.urls.length ?? 0) > 0;
+}
+
+function refreshExportLocalCopyUi(doc: { localAssets?: LocalAssetSnapshot }): void {
+  const count = doc.localAssets?.urls.length ?? 0;
+  document.getElementById('docx-local-copy-choice')?.classList.toggle('hidden', count === 0);
+  document.getElementById('aimg-local-copy-choice')?.classList.toggle('hidden', count === 0);
+  const label = count > 0 ? `本次会话刚上传的 ${count} 张图片：使用上传前的本地图片` : '';
+  const docxLabel = document.getElementById('docx-local-copy-label');
+  const aimgLabel = document.getElementById('aimg-local-copy-label');
+  if (docxLabel) docxLabel.textContent = label;
+  if (aimgLabel) aimgLabel.textContent = label;
+  // 有本地副本候选但用户还没选择：Word 导出暂不可提交，并明确提示先选择图片方式
+  const needChoice = count > 0 && docxLocalCopyChoice === null;
+  const docxBtn = document.getElementById('btn-export-docx') as HTMLButtonElement | null;
+  if (docxBtn) docxBtn.disabled = needChoice;
+  const hint = document.getElementById('docx-local-copy-hint');
+  if (hint) {
+    hint.textContent = needChoice ? '请先选择此次导出要使用的图片方式' : '';
+    hint.classList.toggle('hidden', !needChoice);
+  }
+  syncLocalCopyRadios();
+}
+
+function refreshUploadBusyTip(): void {
+  const tip = document.getElementById('pub-upload-busy-tip');
+  if (!tip) return;
+  const pending = preview ? getPendingImageUploads(preview.tabId || undefined) : 0;
+  tip.classList.toggle('hidden', pending === 0);
+}
+
+function refreshRemoteImageHint(remoteCount: number): void {
+  const hint = document.getElementById('pub-remote-img-hint');
+  if (!hint) return;
+  if (remoteCount > 0) {
+    hint.textContent = `正文里有 ${remoteCount} 张外链图片，复制到平台后请核对草稿是否正常显示。`;
+    hint.classList.remove('hidden');
+  } else {
+    hint.textContent = '';
+    hint.classList.add('hidden');
+  }
+}
+
 function articleSnapshot(doc: PublishDocument): ArticleImageSnapshot {
-  return {
+  const snapshot: ArticleImageSnapshot = {
     tabId: doc.tabId ?? '',
     title: doc.title,
     filePath: doc.filePath,
@@ -113,6 +187,23 @@ function articleSnapshot(doc: PublishDocument): ArticleImageSnapshot {
     softLineBreaks: doc.softLineBreaks !== false,
     skin: currentPersistedSkin(),
   };
+  if (aimgLocalCopyChoice === 'local' && doc.localAssets && doc.localAssets.urls.length > 0) {
+    snapshot.localAssets = doc.localAssets;
+  }
+  return snapshot;
+}
+
+/** 长图有本地副本候选但用户还没选择图片方式：不生成预览，明确提示先选择 */
+function showArticleImageChoicePrompt(): void {
+  hideArticleImage();
+  const status = document.getElementById('aimg-status');
+  if (!status) return;
+  status.className = 'aimg-status is-warn';
+  status.replaceChildren();
+  const span = document.createElement('span');
+  span.className = 'aimg-status-text';
+  span.textContent = '请先选择此次长图要使用的图片方式，选定后会自动生成预览。';
+  status.appendChild(span);
 }
 
 export function switchPublishTab(name: PublishTab): void {
@@ -130,11 +221,13 @@ export function switchPublishTab(name: PublishTab): void {
   document.getElementById('pub-pane-image')?.classList.toggle('hidden', target !== 'image');
   $('pub-pane-export').classList.toggle('hidden', target !== 'export');
   if (target === 'wechat') {
-    // 长图直达时没构建平台稿，真正切到「多平台复制」再补上
+    // 长图直达时没构建平台稿，真正切到「多平台复制」再补上（仍使用打开时冻结的同一份快照）
     if (preview && !preview.articleStarted) refreshPublishPreview(preview);
   } else if (target === 'image') {
-    if (preview) showArticleImage(articleSnapshot(preview));
-    else hideArticleImage();
+    if (preview) {
+      if (hasLocalCopyCandidates(preview) && aimgLocalCopyChoice === null) showArticleImageChoicePrompt();
+      else showArticleImage(articleSnapshot(preview));
+    } else hideArticleImage();
   }
 }
 
@@ -143,7 +236,14 @@ function captureDocument(includeDom = false) {
   const markdown = d().getMarkdown();
   // 富文本打印需要保留公式和代码高亮，不能在选择保存位置后再读编辑器。
   const editorDom = includeDom && !d().isSourceMode() ? d().getEditorDom()?.cloneNode(true) as HTMLElement : null;
-  return { tabId: id, title, filePath: path, markdown, editorDom, softLineBreaks: d().getSoftLineBreaks?.() };
+  // 随当前导出正文冻结一份只读候选记录：之后继续改稿不会影响本次导出
+  const localAssets = freezeLocalAssetSnapshot({
+    tabId: id ?? '',
+    docPath: path,
+    loadGen: d().getLoadGen ? d().getLoadGen() : -1,
+    markdown,
+  });
+  return { tabId: id, title, filePath: path, markdown, editorDom, softLineBreaks: d().getSoftLineBreaks?.(), localAssets };
 }
 
 type PublishDocument = ReturnType<typeof captureDocument>;
@@ -158,7 +258,10 @@ export function invalidatePublish() {
   previewController?.abort();
   previewController = undefined;
   preview = null;
+  resetLocalCopyChoices();
   clearArticleImage();
+  refreshRemoteImageHint(0);
+  refreshUploadBusyTip();
   if (!hadPreview && !dlg?.open) return;
   $('pub-preview')?.replaceChildren();
   if (dlg?.open) dlg.close();
@@ -169,16 +272,11 @@ function blocked() {
   d().showToast('大文件暂不支持整篇导出或发布，请先拆分');
   return true;
 }
-function exportDocument(includeDom = false): PublishDocument {
-  // 命令面板也能直接导出，关闭发布窗口后不能继续用上一次预览。
+function exportDocument(includeDom = true): PublishDocument {
+  // 弹窗打开时始终沿用打开时冻结的同一份快照，绝不回头读取实时编辑区补取 DOM 或正文
   const dlg = $<HTMLDialogElement>('publish-dialog');
-  if (dlg.open && preview) {
-    // 长图直达时没克隆富文本节点，打印 PDF 前再按需补上
-    if (includeDom && !preview.editorDom && !d().isSourceMode()) {
-      preview.editorDom = d().getEditorDom()?.cloneNode(true) as HTMLElement | null;
-    }
-    return preview;
-  }
+  if (dlg.open && preview) return preview;
+  // 命令面板或快捷键直出：在当次操作开始时一次性冻结正文与渲染 DOM
   return captureDocument(includeDom);
 }
 
@@ -189,7 +287,8 @@ function breakArgs({ softLineBreaks }: PublishDocument): [] | [boolean] {
 export function refreshPublishLineBreaks(on: boolean) {
   if (!preview || !$<HTMLDialogElement>('publish-dialog').open) return;
   if (currentTab === 'wechat' || preview.articleStarted) {
-    refreshPublishPreview({ ...preview, softLineBreaks: on, editorDom: null });
+    // 保留打开时冻结的克隆 DOM，打印/PDF 仍基于同一份快照
+    refreshPublishPreview({ ...preview, softLineBreaks: on });
   } else {
     preview.softLineBreaks = on;
   }
@@ -213,6 +312,8 @@ function refreshPublishPreview(doc: PublishDocument): void {
   const { signal } = previewController;
   const snapshot: NonNullable<typeof preview> = { ...doc, article: null, articleStarted: true };
   preview = snapshot;
+  refreshExportLocalCopyUi(snapshot);
+  refreshUploadBusyTip();
   const platformSelect = $<HTMLSelectElement>('pub-platform');
   const themeSelect = $<HTMLSelectElement>('pub-theme');
   const platform = platformSelect.value as PublishPlatform;
@@ -226,6 +327,7 @@ function refreshPublishPreview(doc: PublishDocument): void {
     snapshot.article = platformArticle(result);
     pane.innerHTML = snapshot.article.html;
     copy.disabled = false;
+    refreshRemoteImageHint(result.remoteImgCount ?? 0);
     if (result.diagramFallbackCount) d().showToast(`有 ${result.diagramFallbackCount} 张图没画出来，已保留源码`);
   }
   const result = buildPlatformArticle(snapshot.markdown, platform, theme, signal, ...breakArgs(snapshot));
@@ -268,8 +370,13 @@ export function openPublishDialog(initialTab: PublishTab = 'wechat', seedText?: 
   const dlg = $<HTMLDialogElement>('publish-dialog');
   const tab: PublishTab = initialTab === 'image' && !supportsArticleImage() ? 'export' : initialTab;
   const imageFastPath = tab === 'image';
-  // 长图直达只采集文字快照，不克隆富文本节点，也不提前构建平台稿件
-  const doc = captureDocument(!imageFastPath);
+  // 打开弹窗时一次性冻结同一份文档快照：Markdown、克隆的渲染 DOM、文档路径与候选本地副本表
+  // 长图直达同样冻结富文本 DOM，之后切到 PDF / Word 不会补读正在编辑的正文
+  const doc = captureDocument(true);
+  // 每次打开都回到未选择状态：有本地副本候选时保持未选择，必须由用户当次明确选择图片方式
+  resetLocalCopyChoices();
+  syncLocalCopyRadios();
+  refreshExportLocalCopyUi(doc);
 
   if (imageFastPath) {
     previewSequence++;
@@ -291,7 +398,25 @@ export function openPublishDialog(initialTab: PublishTab = 'wechat', seedText?: 
   refreshCardCanvas();
 
   dlg.showModal();
+  refreshUploadBusyTip();
   if (imageFastPath) switchPublishTab('image');
+}
+
+/** 仅当用户明确点击「整理排版」时才重新采集当前文档；其它页签切换一律沿用打开时的冻结快照 */
+export function recapturePublishSnapshot(): void {
+  const dlg = $<HTMLDialogElement>('publish-dialog');
+  if (!dlg.open || !preview) return;
+  const doc = captureDocument(true);
+  refreshExportLocalCopyUi(doc);
+  if (currentTab === 'wechat' || preview.articleStarted) {
+    refreshPublishPreview(doc);
+  } else {
+    preview = { ...preview, ...doc, article: null };
+    if (currentTab === 'image') {
+      if (hasLocalCopyCandidates(doc) && aimgLocalCopyChoice === null) showArticleImageChoicePrompt();
+      else showArticleImage(articleSnapshot(preview));
+    }
+  }
 }
 
 async function pickExportPath(name: string, filter: string, extension: string) {
@@ -310,14 +435,46 @@ async function pickExportPath(name: string, filter: string, extension: string) {
 
 export async function handleExportDocx(): Promise<void> {
   if (blocked()) return;
-  const tab = exportDocument();
+  const dlg = $<HTMLDialogElement>('publish-dialog');
+  const dialogOpen = dlg.open;
+  // 命令面板直出 Word：当前文档存在可用本地副本候选时，先打开发布弹窗切到文档导出页让用户明确选择
+  if (!dialogOpen) {
+    const probe = captureDocument(false);
+    if (hasLocalCopyCandidates(probe)) {
+      openPublishDialog('export');
+      d().showToast('请先选择此次导出要使用的图片方式');
+      return;
+    }
+  }
+  const tab = exportDocument(!dialogOpen ? false : true);
+  const hasCandidates = hasLocalCopyCandidates(tab);
+  if (dialogOpen && hasCandidates && docxLocalCopyChoice === null) {
+    d().showToast('请先选择此次导出要使用的图片方式');
+    return;
+  }
+  // 在选保存路径之前冻结本次图片方式决定：选完路径返回后只使用这份决定与冻结正文，不再读取弹窗里的全局状态
+  const chosenLocalAssets = dialogOpen && docxLocalCopyChoice === 'local' && hasCandidates && tab.localAssets
+    ? tab.localAssets : undefined;
   const defName = tab.title.replace(/\.[^.]+$/, '') + '.docx';
   const picked = await pickExportPath(defName, 'Word 文档', 'docx');
   if (!picked) return;
   try {
-    const bytes = await exportDocxBytes(tab.markdown, tab.filePath, ...breakArgs(tab));
+    const stats: WordExportStats = { reusedLocalCount: 0, missingImageCount: 0 };
+    const soft = breakArgs(tab);
+    const bytes = await exportDocxBytes(tab.markdown, tab.filePath, soft.length ? soft[0] : undefined, {
+      ...(chosenLocalAssets ? { localAssets: chosenLocalAssets } : {}),
+      stats,
+    });
     await bridge.writeBinaryFile(picked, bytes);
-    d().showToast('Word 文档已保存');
+    let message = 'Word 文档已保存';
+    if (stats.reusedLocalCount > 0 && stats.missingImageCount > 0) {
+      message = `Word 文档已保存：复用 ${stats.reusedLocalCount} 张本地副本，${stats.missingImageCount} 张图片未能嵌入`;
+    } else if (stats.reusedLocalCount > 0) {
+      message = `Word 文档已保存：复用了 ${stats.reusedLocalCount} 张本地副本`;
+    } else if (stats.missingImageCount > 0) {
+      message = `Word 文档已保存，但有 ${stats.missingImageCount} 张图片未能嵌入`;
+    }
+    d().showToast(message);
   } catch {
     d().showToast('Word 文档未保存，请检查保存位置后重试');
   }
@@ -493,12 +650,20 @@ export async function printCurrentDocument(): Promise<void> {
 export async function handleExportPdf(): Promise<void> {
   if (blocked()) return;
   const tab = exportDocument(true);
+  // 外链图片仍需联网渲染，只提前告知数量，不把它们误算成缺图
+  const remoteCount = countExternalImages(tab.markdown, tab.softLineBreaks);
+  const remoteNote = remoteCount > 0 ? `有 ${remoteCount} 张外链图片需要联网才能显示` : '';
   const pubDlg = $<HTMLDialogElement>('publish-dialog');
   if (pubDlg.open) pubDlg.close();
 
   // macOS 无 Windows 专属的离屏 WebView2 打印能力，改走系统打印面板另存 PDF
   if (isMac() || !isTauri()) {
-    if (isMac()) d().showToast('请在打印窗口左下角选择「PDF → 存储为 PDF」（建议取消页眉页脚）');
+    if (isMac()) {
+      const macTip = '请在打印窗口左下角选择「PDF → 存储为 PDF」（建议取消页眉页脚）';
+      d().showToast(remoteNote ? `${macTip}；${remoteNote}` : macTip);
+    } else if (remoteNote) {
+      d().showToast(remoteNote);
+    }
     try {
       await printSnapshot(tab);
     } catch (err) {
@@ -507,6 +672,7 @@ export async function handleExportPdf(): Promise<void> {
     }
     return;
   }
+  if (remoteNote) d().showToast(remoteNote);
 
   const defName = tab.title.replace(/\.[^.]+$/, '') + '.pdf';
   // 先选保存路径，再开进度框：取消时不闪进度条，保存框也不遮挡进度框
@@ -543,7 +709,10 @@ export async function handleExportHtml(): Promise<void> {
   try {
     const html = await buildStandaloneHtml(tab.title, tab.markdown, tab.filePath, ...breakArgs(tab));
     await bridge.writeBinaryFile(picked, new TextEncoder().encode(html));
-    d().showToast('单文件 HTML 导出完成');
+    const remoteCount = countExternalImages(tab.markdown, tab.softLineBreaks);
+    d().showToast(remoteCount > 0
+      ? `单文件 HTML 导出完成：有 ${remoteCount} 张外链图片需要联网才能显示`
+      : '单文件 HTML 导出完成');
   } catch {
     d().showToast('网页未保存，请检查保存位置后重试');
   }
@@ -568,8 +737,32 @@ export function bindPublishDialogEvents(): void {
     previewController?.abort();
     previewController = undefined;
     preview = null;
+    resetLocalCopyChoices();
+    syncLocalCopyRadios();
     clearArticleImage();
+    refreshRemoteImageHint(0);
+    refreshUploadBusyTip();
     currentTab = 'wechat';
+  });
+  if (!uploadPendingSubscribed) {
+    uploadPendingSubscribed = true;
+    subscribeImageUploadPending(() => refreshUploadBusyTip());
+  }
+  document.querySelectorAll<HTMLInputElement>('input[name="docx-local-copy"]').forEach((input) => {
+    input.addEventListener('change', () => {
+      if (!input.checked) return;
+      docxLocalCopyChoice = input.value === 'remote' ? 'remote' : 'local';
+      if (preview) refreshExportLocalCopyUi(preview);
+    });
+  });
+  document.querySelectorAll<HTMLInputElement>('input[name="aimg-local-copy"]').forEach((input) => {
+    input.addEventListener('change', () => {
+      if (!input.checked) return;
+      aimgLocalCopyChoice = input.value === 'remote' ? 'remote' : 'local';
+      syncLocalCopyRadios();
+      // 选定图片方式后立即按所选方式，基于同一份冻结快照生成预览
+      if (preview && currentTab === 'image') showArticleImage(articleSnapshot(preview));
+    });
   });
   const sameTab = () => {
     if (!preview) return false;
@@ -584,7 +777,8 @@ export function bindPublishDialogEvents(): void {
     d().showToast('当前文档已切换，请重新打开发布窗口后再整理排版');
   }, true);
   $('pub-platform').addEventListener('change', () => {
-    if (preview) refreshPublishPreview(sameTab() ? captureDocument(true) : preview);
+    // 切换平台沿用打开时冻结的同一份快照，不重新读取实时编辑区；只有明确点击「整理排版」才会重新采集
+    if (preview) refreshPublishPreview(preview);
   });
   $('pub-theme').addEventListener('change', () => {
     if (preview) refreshPublishPreview(preview);
@@ -598,7 +792,8 @@ export function bindPublishDialogEvents(): void {
       return;
     }
     const extra = res.refCount ? `（含 ${res.refCount} 个文末外链脚注）` : '';
-    d().showToast(`已复制，可直接到目标平台粘贴${extra}`);
+    const remoteNote = (res.remoteImgCount ?? 0) > 0 ? `；含 ${res.remoteImgCount} 张外链图片，请核对平台草稿显示` : '';
+    d().showToast(`已复制，可直接到目标平台粘贴${extra}${remoteNote}`);
   });
 
   // 金句卡片实时绘制与导出

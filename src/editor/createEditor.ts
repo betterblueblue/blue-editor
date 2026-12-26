@@ -4,8 +4,8 @@ import { createDocument, Editor, mergeAttributes, type Range } from '@tiptap/cor
 import { closeHistory, isHistoryTransaction, redoDepth, undoDepth } from '@tiptap/pm/history';
 import type { Node as PMNode } from '@tiptap/pm/model';
 import { isBulkEdit } from './codeHighlight';
-import { ReplaceStep } from '@tiptap/pm/transform';
-import { EditorState, Plugin, PluginKey, Selection } from '@tiptap/pm/state';
+import { AddMarkStep, AttrStep, RemoveMarkStep, ReplaceAroundStep, ReplaceStep } from '@tiptap/pm/transform';
+import { EditorState, Plugin, PluginKey, Selection, type Transaction } from '@tiptap/pm/state';
 import { Decoration, DecorationSet, type EditorView } from '@tiptap/pm/view';
 import StarterKit from '@tiptap/starter-kit';
 import Link, { isAllowedUri as defaultLinkIsAllowedUri } from '@tiptap/extension-link';
@@ -38,7 +38,7 @@ import { readDiagramTheme } from '../services/mermaidTheme';
 import type { DiagramBlock } from './mermaidView';
 import { SlashMenuController } from './slash';
 import { BubbleToolbarController, TableToolbarController } from './table-bar';
-import { bridge, type AppSettings } from '../services/bridge';
+import { bridge, type AppSettings, type SavedAssetForUpload } from '../services/bridge';
 import { isAllowedImage, editorJsonToMarkdown, markdownToEditorHtml, type BlockLine, type PreviewAnchor } from '../services/markdown';
 import { withImageValidationScope } from '../services/htmlSanitizer';
 
@@ -56,6 +56,91 @@ function linkHoverHint(href: string): string {
 const findHighlightKey = new PluginKey<DecorationSet>('findHighlight');
 const jumpFlashKey = new PluginKey<DecorationSet>('jumpFlash');
 const imageAnchorKey = new PluginKey<Map<symbol, number>>('imageAnchors');
+
+/** 插图成功后交给图床后台上传的一张图片：带着节点位置、本地相对路径与一次性凭据 */
+export interface InsertedImageUploadItem {
+  token: string;
+  pos: number;
+  src: string;
+  relPath: string;
+  sha1: string;
+  size: number;
+  mime: string;
+  ticket: string;
+  assetDirMode?: 'per-doc' | 'shared';
+  assetDirName?: string;
+  docPath: string;
+  tabId: string;
+  /** 本批插图开始时的文档加载代数与上传配置编号、端口，供上传队列核对是否已过期 */
+  loadGen: number;
+  configEpoch: number;
+  port: number;
+}
+
+export interface UploadAnchorLost {
+  token: string;
+  phase: 'pending' | 'done';
+}
+
+interface UploadAnchorState {
+  token: string;
+  pos: number;
+  node: PMNode;
+  src: string;
+  phase: 'pending' | 'done';
+}
+
+interface ImageUploadPluginState {
+  anchors: Map<string, UploadAnchorState>;
+  decorations: DecorationSet;
+}
+
+type ImageUploadPluginMeta =
+  | { add: Array<{ token: string; pos: number; src: string }> }
+  | { complete: { token: string; url: string } }
+  | { remove: string[] }
+  | { reset: true };
+
+const imageUploadKey = new PluginKey<ImageUploadPluginState>('imageUploadAnchors');
+
+/**
+ * 沿一次事务逐步跟踪图片节点：只允许前面的普通编辑、宽度等非 src 属性修改和标记变化；
+ * 节点被删除、整节点替换、剪切、撤销插图或 src 被改时立即判定失效（返回 null）。
+ */
+function trackUploadAnchor(tr: Transaction, anchor: UploadAnchorState): { pos: number; node: PMNode } | null {
+  let pos = anchor.pos;
+  const size = anchor.node.nodeSize;
+  let attrTouched = false;
+  let markTouched = false;
+  for (let i = 0; i < tr.steps.length; i++) {
+    const step = tr.steps[i];
+    if (step instanceof AttrStep) {
+      if (step.pos === pos) {
+        if (step.attr === 'src') {
+          if (String(step.value) !== anchor.src) return null;
+        } else {
+          attrTouched = true;
+        }
+      }
+    } else if (step instanceof ReplaceStep) {
+      if (step.from < pos + size && step.to > pos) return null;
+    } else if (step instanceof ReplaceAroundStep) {
+      const insideGap = pos >= step.gapFrom && pos + size <= step.gapTo;
+      if (!insideGap && step.from < pos + size && step.to > pos) return null;
+    } else if (step instanceof AddMarkStep || step instanceof RemoveMarkStep) {
+      if (step.from <= pos && step.to >= pos + size) markTouched = true;
+    }
+    const mapped = tr.mapping.maps[i].mapResult(pos, 1);
+    if (mapped.deleted) return null;
+    pos = mapped.pos;
+  }
+  if (pos < 0 || pos + size > tr.doc.content.size) return null;
+  const node = tr.doc.nodeAt(pos);
+  if (!node || node.type.name !== 'image' || node.nodeSize !== size) return null;
+  if (String(node.attrs.src || '') !== anchor.src) return null;
+  if (node !== anchor.node && !attrTouched && !markTouched) return null;
+  return { pos, node };
+}
 
 // 锚点只存在于插件状态里，不改动正文、选区和撤销历史。
 const imageAnchors = new Plugin({
@@ -95,6 +180,14 @@ export interface EditorHostOptions {
   getAssetOptions?: () => Pick<AppSettings, 'assetDirMode' | 'assetDirName'>;
   onSharedAsset?: (docPath: string) => void;
   canInsertImage?: () => boolean;
+  /** 当前是否开启本机图床自动上传及端口（在插图开始时读取一次；epoch/pending 用于识别批次过期） */
+  getImageUploadConfig?: () => { enabled: boolean; port: number; epoch?: number; pending?: boolean };
+  /** 当前文档此刻是否适合排队上传（关闭中、源码侧、恢复中等返回 false） */
+  canUploadImage?: () => boolean;
+  /** 本地插入成功后把新图片节点与一次性凭据交给上传控制器 */
+  onImagesReadyForUpload?: (items: InsertedImageUploadItem[]) => void;
+  /** 图片节点被删除、替换、改地址或文档重载时通知作废对应任务/元数据记录 */
+  onUploadAnchorsLost?: (lost: UploadAnchorLost[]) => void;
   isTypewriter: () => boolean;
   isFocusMode: () => boolean;
   onLargePaste?: (text: string, view: EditorView) => boolean;
@@ -106,11 +199,24 @@ export interface EditorHostOptions {
   onToast: (msg: string) => void;
 }
 
-/** 将粘贴的大图在客户端压缩为轻量 WebP（小图或 GIF 保持原样） */
-async function compressImageIfNeeded(file: File): Promise<{ name: string; bytes: Uint8Array }> {
+function isWebpBytes(bytes: Uint8Array): boolean {
+  return bytes.byteLength >= 12
+    && bytes[0] === 0x52 && bytes[1] === 0x49 && bytes[2] === 0x46 && bytes[3] === 0x46
+    && bytes[8] === 0x57 && bytes[9] === 0x45 && bytes[10] === 0x42 && bytes[11] === 0x50;
+}
+
+function isPngBytes(bytes: Uint8Array): boolean {
+  return bytes.byteLength >= 8
+    && bytes[0] === 0x89 && bytes[1] === 0x50 && bytes[2] === 0x4e && bytes[3] === 0x47
+    && bytes[4] === 0x0d && bytes[5] === 0x0a && bytes[6] === 0x1a && bytes[7] === 0x0a;
+}
+
+/** 将粘贴的大图在客户端压缩为轻量 WebP（小图或 GIF 保持原样）；编码器退回 PNG 时按实际 PNG 命名 */
+async function compressImageIfNeeded(file: File): Promise<{ name: string; bytes: Uint8Array; mime: string }> {
   const raw = new Uint8Array(await file.arrayBuffer());
+  const rawMime = file.type || (isPngBytes(raw) ? 'image/png' : isWebpBytes(raw) ? 'image/webp' : '');
   if (file.type === 'image/gif' || file.type === 'image/svg+xml' || raw.byteLength < 180 * 1024) {
-    return { name: file.name || 'image.png', bytes: raw };
+    return { name: file.name || 'image.png', bytes: raw, mime: rawMime };
   }
   try {
     const bmp = await createImageBitmap(file);
@@ -120,21 +226,50 @@ async function compressImageIfNeeded(file: File): Promise<{ name: string; bytes:
     canvas.width = Math.round(bmp.width * scale);
     canvas.height = Math.round(bmp.height * scale);
     const ctx = canvas.getContext('2d');
-    if (!ctx) return { name: file.name || 'image.png', bytes: raw };
+    if (!ctx) return { name: file.name || 'image.png', bytes: raw, mime: rawMime };
     ctx.drawImage(bmp, 0, 0, canvas.width, canvas.height);
     bmp.close();
     const blob = await new Promise<Blob | null>((res) => canvas.toBlob(res, 'image/webp', 0.86));
     if (!blob || blob.size >= raw.byteLength) {
-      return { name: file.name || 'image.png', bytes: raw };
+      return { name: file.name || 'image.png', bytes: raw, mime: rawMime };
     }
+    const out = new Uint8Array(await blob.arrayBuffer());
     const base = (file.name || 'image').replace(/\.[^.]+$/, '');
-    return { name: `${base}.webp`, bytes: new Uint8Array(await blob.arrayBuffer()) };
+    // 核验实际二进制头：只有确实是 WebP 才标 .webp，编码器退回 PNG 时按 PNG 处理
+    if (isWebpBytes(out)) return { name: `${base}.webp`, bytes: out, mime: 'image/webp' };
+    if (isPngBytes(out)) return { name: `${base}.png`, bytes: out, mime: 'image/png' };
+    return { name: file.name || 'image.png', bytes: raw, mime: rawMime };
   } catch {
-    return { name: file.name || 'image.png', bytes: raw };
+    return { name: file.name || 'image.png', bytes: raw, mime: rawMime };
   }
 }
 
+function encodeAssetRef(raw: string): string {
+  return raw.split('/').map(part => encodeURIComponent(part).replace(/\(/g, '%28').replace(/\)/g, '%29')).join('/');
+}
+
 const tableDiagramMessage = '请把光标移到正文再粘贴图表';
+
+function hasMixedImagePayload(data: DataTransfer | null | undefined): boolean {
+  if (!data?.getData) return false;
+  try {
+    return ['text/html', 'text/uri-list'].some(type => (data.getData(type) || '').trim().length > 0);
+  } catch {
+    // 无法确定来源时交给编辑器默认处理。
+    return true;
+  }
+}
+
+/** 未签发上传凭据时按已知原因给出简短中文说明，不暴露内部错误码或地址 */
+function describeUploadSkip(reason: string, count: number): string {
+  const label = `${count} 张图片`;
+  switch (reason) {
+    case 'too_large': return `${label}超过上传大小限制，已保留本地图片`;
+    case 'quota_exceeded': return `${label}因本次上传数量已达上限未上传，已保留本地图片`;
+    case 'unsupported_format': return `${label}格式不支持自动上传，已保留本地图片`;
+    default: return `${label}未自动上传，已保留本地图片`;
+  }
+}
 
 function containsDiagram(data: DataTransfer): boolean {
   const vscode = data.getData('vscode-editor-data');
@@ -269,6 +404,11 @@ export function createBlueEditor(opts: EditorHostOptions) {
     for (const block of diagrams) block.resume(reset, theme);
   }
   function beginDocumentLoad() {
+    // 文档重载/切源码/恢复历史前，先让上传控制器作废仍在跟踪的图片节点
+    const uploadState = imageUploadKey.getState(editor.state);
+    if (uploadState?.anchors.size) {
+      opts.onUploadAnchorsLost?.([...uploadState.anchors.values()].map(anchor => ({ token: anchor.token, phase: anchor.phase })));
+    }
     loading = true;
     pauseDiagrams();
     documentGeneration++;
@@ -276,45 +416,200 @@ export function createBlueEditor(opts: EditorHostOptions) {
   }
 
   const imageTasks = new Set<Promise<boolean>>();
+  let uploadSeq = 0;
+  const nextUploadToken = () => `imgup-${++uploadSeq}-${Math.random().toString(36).slice(2, 8)}`;
   async function insertImages(editor: Editor, files: File[], id: symbol) {
     const docPath = opts.getDocPath();
     const tabId = opts.getTabId?.();
     const started = generation;
+    const startLoadGen = documentGeneration;
     const asset = opts.getAssetOptions?.() ?? {};
+    const uploadConfig = opts.getImageUploadConfig?.() ?? { enabled: false, port: 0 };
+    const batchConfigEpoch = uploadConfig.epoch ?? 0;
+    const startPort = uploadConfig.port;
+    const uploadEligible = !!docPath && uploadConfig.enabled === true && uploadConfig.pending !== true
+      && opts.canUploadImage?.() !== false;
+    // 本地保存返回后与入队前都要复核：配置编号、端口、标签/路径、加载代数、关闭态与右侧未同步编辑任一项变化就放弃上传
+    const uploadStillValid = () => {
+      if (!uploadEligible) return false;
+      if (started !== generation || documentGeneration !== startLoadGen) return false;
+      if (opts.getTabId?.() !== tabId || opts.getDocPath() !== docPath) return false;
+      if (opts.canUploadImage?.() === false) return false;
+      const now = opts.getImageUploadConfig?.() ?? { enabled: false, port: 0 };
+      return now.enabled === true && now.pending !== true && now.port === startPort && (now.epoch ?? 0) === batchConfigEpoch;
+    };
+    let targetError: Error | null = null;
     const checkTarget = () => {
       if (editor.isDestroyed || started !== generation || opts.getTabId?.() !== tabId || opts.getDocPath() !== docPath) {
-        throw new Error('文档已切换，请回到原文重新插入图片');
+        targetError = new Error('文档已切换，请回到原文重新插入图片');
+        throw targetError;
       }
       const pos = imageAnchorKey.getState(editor.state)?.get(id);
-      if (pos === undefined) throw new Error('原插入位置已删除，请重新插入图片');
+      if (pos === undefined) {
+        targetError = new Error('原插入位置已删除，请重新插入图片');
+        throw targetError;
+      }
       return pos;
     };
-    const images = [];
-    for (const f of files) {
-      if (!f.type.startsWith('image/')) continue;
-      const { name, bytes } = await compressImageIfNeeded(f);
-      checkTarget();
-      let src: string;
-      if (docPath) {
-        const raw = await bridge.saveAsset(docPath, name, bytes, asset);
-        if (asset.assetDirMode === 'shared') opts.onSharedAsset?.(docPath);
-        src = raw.split('/').map(part => encodeURIComponent(part).replace(/\(/g, '%28').replace(/\)/g, '%29')).join('/');
-      } else {
-        // 未保存文档先转为 data URL，保存后可继续使用
-        const blob = new Blob([bytes as unknown as BlobPart], { type: name.endsWith('.webp') ? 'image/webp' : f.type });
-        src = await new Promise<string>((res, reject) => {
-          const reader = new FileReader();
-          reader.onerror = reader.onabort = () => reject(new Error('无法读取图片，请重试'));
-          reader.onload = () => res(String(reader.result || ''));
-          reader.readAsDataURL(blob);
-        });
+    const images: Array<{ type: string; attrs: { src: string; alt: string } }> = [];
+    const uploadCandidates: Array<{
+      src: string;
+      saved: SavedAssetForUpload;
+      assetDirMode?: 'per-doc' | 'shared';
+      assetDirName?: string;
+    }> = [];
+    const failures: Array<{ name: string; reason: string }> = [];
+    const skippedReasons = new Map<string, number>();
+    // 本批已经拿到但尚未移交给上传队列的一次性凭据：无论成功、失败还是中途退出，都在 finally 统一丢弃
+    const pendingTickets = new Set<string>();
+    try {
+      for (const f of files) {
+        if (!f.type.startsWith('image/')) continue;
+        const displayName = f.name || '未命名图片';
+        try {
+          const { name, bytes, mime } = await compressImageIfNeeded(f);
+          checkTarget();
+          let src: string;
+          let saved: SavedAssetForUpload | null = null;
+          let uploadReady = false;
+          if (docPath) {
+            if (uploadEligible) {
+              saved = await bridge.saveAssetForUpload(docPath, name, bytes, {
+                assetDirMode: asset.assetDirMode, assetDirName: asset.assetDirName, requestTicket: true,
+              });
+              if (asset.assetDirMode === 'shared') opts.onSharedAsset?.(docPath);
+              const issued = saved && typeof saved.uploadTicket === 'string' ? saved.uploadTicket : '';
+              if (issued) pendingTickets.add(issued);
+              if (!saved || typeof saved.relPath !== 'string' || !saved.relPath
+                || typeof saved.sha1 !== 'string' || typeof saved.size !== 'number') {
+                throw new Error('图片保存结果异常，请重试');
+              }
+              src = encodeAssetRef(saved.relPath);
+              if (issued) {
+                if (uploadStillValid()) {
+                  uploadReady = true;
+                } else {
+                  // 配置或文档归属已变化：立刻放弃上传并丢弃凭据，图片仍保留在本地
+                  pendingTickets.delete(issued);
+                  void bridge.discardImageUploadTickets([issued]).catch(() => {});
+                }
+              } else if (typeof saved.skipReason === 'string' && saved.skipReason) {
+                skippedReasons.set(saved.skipReason, (skippedReasons.get(saved.skipReason) ?? 0) + 1);
+              }
+            } else {
+              const raw = await bridge.saveAsset(docPath, name, bytes, asset);
+              if (asset.assetDirMode === 'shared') opts.onSharedAsset?.(docPath);
+              src = encodeAssetRef(raw);
+            }
+          } else {
+            // 未保存文档先转为 data URL，保存后可继续使用
+            const blob = new Blob([bytes as unknown as BlobPart], { type: mime || (name.endsWith('.webp') ? 'image/webp' : f.type) });
+            src = await new Promise<string>((res, reject) => {
+              const reader = new FileReader();
+              reader.onerror = reader.onabort = () => reject(new Error('无法读取图片，请重试'));
+              reader.onload = () => res(String(reader.result || ''));
+              reader.readAsDataURL(blob);
+            });
+          }
+          checkTarget();
+          if (!src || !isAllowedImage(src)) throw new Error('未命名文档只能嵌入 PNG、JPEG、GIF 或 WebP 图片');
+          images.push({ type: 'image', attrs: { src, alt: name } });
+          if (saved && uploadReady) {
+            uploadCandidates.push({ src, saved, assetDirMode: asset.assetDirMode, assetDirName: asset.assetDirName });
+          }
+        } catch (err) {
+          // 整批目标丢失要中止整次插图；单张本地写入失败只跳过该张，不影响其余成功项按原顺序插入
+          if (err === targetError) throw err;
+          failures.push({ name: displayName, reason: err instanceof Error ? err.message : String(err) });
+        }
       }
-      checkTarget();
-      if (!src || !isAllowedImage(src)) throw new Error('未命名文档只能嵌入 PNG、JPEG、GIF 或 WebP 图片');
-      images.push({ type: 'image', attrs: { src, alt: name } });
-    }
-    if (!editor.commands.insertContentAt(checkTarget(), images, { updateSelection: false })) {
-      throw new Error('请换个位置插入图片');
+      if (!images.length) {
+        if (failures.length === 1) throw new Error(`${failures[0].name}：${failures[0].reason}`);
+        throw new Error(`有 ${failures.length} 张图片未能保存到本地，未插入`);
+      }
+      const insertAt = checkTarget();
+      const before = editor.state.doc;
+      // 一次粘贴只对应一条插图历史：插图前后都关闭历史分组
+      editor.view.dispatch(closeHistory(editor.state.tr).setMeta('addToHistory', false));
+      const ok = editor.commands.insertContentAt(insertAt, images, { updateSelection: false });
+      editor.view.dispatch(closeHistory(editor.state.tr).setMeta('addToHistory', false));
+      if (!ok) throw new Error('请换个位置插入图片');
+      if (uploadCandidates.length) {
+        const after = editor.state.doc;
+        const bySrc = new Map(uploadCandidates.map(candidate => [candidate.src, candidate]));
+        const start = before.content.findDiffStart(after.content) ?? 0;
+        const endDiff = before.content.findDiffEnd(after.content);
+        const end = endDiff ? Math.max(start, endDiff.b) : after.content.size;
+        const used = new Set<string>();
+        const items: InsertedImageUploadItem[] = [];
+        after.nodesBetween(start, Math.min(end, after.content.size), (node, pos) => {
+          if (node.type.name !== 'image') return;
+          const src = String(node.attrs.src || '');
+          const candidate = bySrc.get(src);
+          if (!candidate || used.has(src)) return;
+          const ticket = typeof candidate.saved.uploadTicket === 'string' ? candidate.saved.uploadTicket : '';
+          if (!ticket) return;
+          used.add(src);
+          items.push({
+            token: nextUploadToken(),
+            pos,
+            src,
+            relPath: candidate.saved.relPath,
+            sha1: candidate.saved.sha1,
+            size: candidate.saved.size,
+            mime: candidate.saved.mime,
+            ticket,
+            assetDirMode: candidate.assetDirMode,
+            assetDirName: candidate.assetDirName,
+            docPath: docPath!,
+            tabId: tabId ?? '',
+            loadGen: startLoadGen,
+            configEpoch: batchConfigEpoch,
+            port: startPort,
+          });
+        });
+        const issuedCount = uploadCandidates.filter(candidate => typeof candidate.saved.uploadTicket === 'string' && candidate.saved.uploadTicket).length;
+        if (uploadStillValid() && items.length && items.length === issuedCount) {
+          editor.view.dispatch(editor.state.tr
+            .setMeta(imageUploadKey, { add: items.map(item => ({ token: item.token, pos: item.pos, src: item.src })) })
+            .setMeta('addToHistory', false));
+          let handedOff = false;
+          if (opts.onImagesReadyForUpload) {
+            try {
+              opts.onImagesReadyForUpload(items);
+              handedOff = true;
+            } catch {
+              handedOff = false;
+            }
+          }
+          if (handedOff) {
+            // 已移交给上传队列：凭据从此由队列负责，不再在 finally 丢弃
+            for (const item of items) pendingTickets.delete(item.ticket);
+          } else {
+            // 无法移交：撤销刚登记的待传锚点，凭据留给 finally 统一丢弃
+            editor.view.dispatch(editor.state.tr
+              .setMeta(imageUploadKey, { remove: items.map(item => item.token) })
+              .setMeta('addToHistory', false));
+          }
+        }
+        // 未移交的凭据（含入队前发现批次已过期的全部候选）统一在 finally 释放
+      }
+      if (failures.length) {
+        const names = failures.slice(0, 3).map(item => item.name).join('、');
+        const more = failures.length > 3 ? ` 等 ${failures.length} 张` : '';
+        opts.onToast(`已插入 ${images.length} 张图片；${failures.length} 张未能保存到本地，未插入：${names}${more}`);
+      }
+      if (skippedReasons.size) {
+        const notes: string[] = [];
+        for (const [reason, count] of skippedReasons) notes.push(describeUploadSkip(reason, count));
+        opts.onToast(notes.join('；'));
+      }
+    } finally {
+      if (pendingTickets.size) {
+        const leftover = [...pendingTickets];
+        pendingTickets.clear();
+        void bridge.discardImageUploadTickets(leftover).catch(() => {});
+      }
     }
   }
 
@@ -544,23 +839,25 @@ export function createBlueEditor(opts: EditorHostOptions) {
           opts.onToast(tableDiagramMessage);
           return true;
         }
-        const files = [...(event.clipboardData?.files || [])].filter((f) => f.type.startsWith('image/'));
-        if (files.length) {
+        const data = event.clipboardData;
+        const files = [...(data?.files || [])].filter((f) => f.type.startsWith('image/'));
+        if (files.length && !hasMixedImagePayload(data)) {
           event.preventDefault();
           handleImageFiles(editor, files, view.state.selection.from);
           return true;
         }
         return false;
       },
-      handleDrop(view, event) {
-        const files = [...(event.dataTransfer?.files || [])].filter((f) => f.type.startsWith('image/'));
-        if (files.length) {
-          event.preventDefault();
-          const drop = view.posAtCoords({ left: event.clientX, top: event.clientY });
-          if (drop) handleImageFiles(editor, files, drop.pos);
-          return true;
-        }
-        return false;
+      handleDrop(view, event, _slice, moved) {
+        // 仅处理外部拖入的纯图片文件
+        if (moved || view.dragging) return false;
+        const data = event.dataTransfer;
+        const files = [...(data?.files || [])].filter((f) => f.type.startsWith('image/'));
+        if (!files.length || hasMixedImagePayload(data)) return false;
+        event.preventDefault();
+        const drop = view.posAtCoords({ left: event.clientX, top: event.clientY });
+        if (drop) handleImageFiles(editor, files, drop.pos);
+        return true;
       },
     },
     onUpdate({ editor: ed }) {
@@ -635,6 +932,61 @@ export function createBlueEditor(opts: EditorHostOptions) {
   const onCodeBlockImageBlocked = () => opts.onToast('当前段落包含图片，不能直接转为代码块，请另起一段后再试');
   editor.view.dom.addEventListener(codeBlockImageBlockedEvent, onCodeBlockImageBlocked);
   editor.registerPlugin(imageAnchors);
+  // 上传节点追踪：不改正文、不碰选区，只在插件状态里跟随图片节点位置并给待上传图片加轻量装饰
+  editor.registerPlugin(new Plugin<ImageUploadPluginState>({
+    key: imageUploadKey,
+    state: {
+      init: () => ({ anchors: new Map<string, UploadAnchorState>(), decorations: DecorationSet.empty }),
+      apply(tr, previous) {
+        const meta = tr.getMeta(imageUploadKey) as ImageUploadPluginMeta | undefined;
+        if (!tr.docChanged && !meta) return previous;
+        if (meta && 'reset' in meta) return { anchors: new Map<string, UploadAnchorState>(), decorations: DecorationSet.empty };
+        const next = new Map<string, UploadAnchorState>();
+        const lost: UploadAnchorLost[] = [];
+        const completed = meta && 'complete' in meta ? meta.complete : null;
+        const removed = new Set(meta && 'remove' in meta ? meta.remove : []);
+        for (const [token, anchor] of previous.anchors) {
+          if (removed.has(token)) continue;
+          if (completed && completed.token === token) {
+            const mapped = tr.mapping.mapResult(anchor.pos, 1);
+            const node = mapped.deleted ? null : tr.doc.nodeAt(mapped.pos);
+            if (node && node.type.name === 'image' && String(node.attrs.src || '') === completed.url) {
+              next.set(token, { token, pos: mapped.pos, node, src: completed.url, phase: 'done' });
+            } else {
+              lost.push({ token, phase: 'pending' });
+            }
+            continue;
+          }
+          if (!tr.docChanged) {
+            next.set(token, anchor);
+            continue;
+          }
+          const tracked = trackUploadAnchor(tr, anchor);
+          if (tracked) next.set(token, { ...anchor, pos: tracked.pos, node: tracked.node });
+          else lost.push({ token, phase: anchor.phase });
+        }
+        if (meta && 'add' in meta) {
+          for (const item of meta.add) {
+            const node = tr.doc.nodeAt(item.pos);
+            if (node && node.type.name === 'image' && String(node.attrs.src || '') === item.src) {
+              next.set(item.token, { token: item.token, pos: item.pos, node, src: item.src, phase: 'pending' });
+            }
+          }
+        }
+        if (lost.length) queueMicrotask(() => opts.onUploadAnchorsLost?.(lost));
+        const decorations: Decoration[] = [];
+        for (const anchor of next.values()) {
+          if (anchor.phase === 'pending') {
+            decorations.push(Decoration.node(anchor.pos, anchor.pos + anchor.node.nodeSize, { class: 'img-upload-pending' }));
+          }
+        }
+        return { anchors: next, decorations: DecorationSet.create(tr.doc, decorations) };
+      },
+    },
+    props: {
+      decorations: state => imageUploadKey.getState(state)?.decorations ?? DecorationSet.empty,
+    },
+  }));
   editor.registerPlugin(new Plugin({
     filterTransaction(tr, state) {
       const root = tr.getMeta('appendedTransaction');
@@ -755,8 +1107,42 @@ export function createBlueEditor(opts: EditorHostOptions) {
     hasPendingRawHtmlEdit: () => [...rawHtmlEdits].some(edit => edit.hasChanges()),
     commitPendingRawHtmlEdits: () => [...rawHtmlEdits].every(edit => edit.commit()),
     cancelPendingRawHtmlEdits,
-    invalidateImages() { generation++; },
+    invalidateImages(options: { bumpLoadGen?: boolean } = {}) {
+      generation++;
+      // 改名、另存为等文档路径变化时同步递增加载代数：旧任务与迟到回包立即失效，改回原名也不会复活
+      if (options.bumpLoadGen) documentGeneration++;
+      const state = imageUploadKey.getState(editor.state);
+      const anchors = state ? [...state.anchors.values()] : [];
+      if (anchors.length) {
+        editor.view.dispatch(editor.state.tr.setMeta(imageUploadKey, { reset: true }).setMeta('addToHistory', false));
+        opts.onUploadAnchorsLost?.(anchors.map(anchor => ({ token: anchor.token, phase: anchor.phase })));
+      }
+    },
     async waitForImages() { return (await Promise.all(imageTasks)).every(Boolean); },
+    getDocumentGeneration: () => documentGeneration,
+    getImageUploadAnchor(token: string): 'pending' | 'done' | null {
+      return imageUploadKey.getState(editor.state)?.anchors.get(token)?.phase ?? null;
+    },
+    /** 只改 src 属性、不进撤销历史、不抢焦点；节点已变返回 stale，输入法组词中返回 deferred */
+    applyImageUploadSrc(token: string, expectedSrc: string, url: string): 'ok' | 'stale' | 'deferred' {
+      if (editor.isDestroyed) return 'stale';
+      const anchor = imageUploadKey.getState(editor.state)?.anchors.get(token);
+      if (!anchor || anchor.phase !== 'pending') return 'stale';
+      const node = editor.state.doc.nodeAt(anchor.pos);
+      if (!node || node.type.name !== 'image' || String(node.attrs.src || '') !== expectedSrc) return 'stale';
+      if (editor.view.composing) return 'deferred';
+      const tr = editor.state.tr.setNodeAttribute(anchor.pos, 'src', url)
+        .setMeta('addToHistory', false)
+        .setMeta(imageUploadKey, { complete: { token, url } });
+      editor.view.dispatch(tr);
+      return 'ok';
+    },
+    dropImageUploadAnchors(tokens: string[]) {
+      if (editor.isDestroyed || !tokens.length) return;
+      const state = imageUploadKey.getState(editor.state);
+      if (!state || !tokens.some(token => state.anchors.has(token))) return;
+      editor.view.dispatch(editor.state.tr.setMeta(imageUploadKey, { remove: tokens }).setMeta('addToHistory', false));
+    },
     blockAnchors(lines: BlockLine[]): PreviewAnchor[] {
       const selected = new Map<number, number>();
       for (let i = 0; i < lines.length; i += Math.ceil(lines.length / 500)) selected.set(lines[i].index, lines[i].line);
@@ -779,7 +1165,8 @@ export function createBlueEditor(opts: EditorHostOptions) {
         const state = editor.state;
         const empty = editor.schema.topNodeType.createAndFill()!;
         // 删空的稿件仍可能通过撤销栈或图片锚点引用旧内容。
-        if (!state.doc.eq(empty) || undoDepth(state) || redoDepth(state) || imageAnchorKey.getState(state)?.size) resetView(empty);
+        if (!state.doc.eq(empty) || undoDepth(state) || redoDepth(state) || imageAnchorKey.getState(state)?.size
+          || imageUploadKey.getState(state)?.anchors.size) resetView(empty);
       } finally {
         suppressChange = loading = false;
       }
@@ -836,6 +1223,7 @@ export function createBlueEditor(opts: EditorHostOptions) {
         const tr = closeHistory(editor.state.tr).setTime(0);
         tr.replaceWith(0, tr.doc.content.size, doc.content);
         tr.setSelection(startTextSelection(tr.doc));
+        tr.setMeta(imageUploadKey, { reset: true });
         editor.view.dispatch(tr);
       } finally {
         endDocumentLoad(true);
@@ -921,6 +1309,10 @@ export function createBlueEditor(opts: EditorHostOptions) {
       cancelHeadingFlash();
       headingFlashInterrupts.dispose();
       cancelPendingRawHtmlEdits();
+      const uploadState = imageUploadKey.getState(editor.state);
+      if (uploadState?.anchors.size) {
+        opts.onUploadAnchorsLost?.([...uploadState.anchors.values()].map(anchor => ({ token: anchor.token, phase: anchor.phase })));
+      }
       cancelScroll();
       opts.scrollContainer.removeEventListener('scroll', onScrollContainerScroll);
       opts.scrollContainer.removeEventListener('wheel', onScrollContainerWheel);

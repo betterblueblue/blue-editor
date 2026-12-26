@@ -37,6 +37,7 @@ import { findMermaidBlocks } from './mermaidDom';
 import { createDiagramPngBatch, diagramPrintCss, embedDiagramSvgs, platformDiagramImages, type WordDiagram } from './mermaidExport';
 import { bridge, resolveLocalFilePath } from './bridge';
 import { migrateSkinId, type SkinId } from '../styles/skins';
+import type { LocalAssetResolver, LocalAssetSnapshot } from '../ui/imageUpload';
 
 export type PublishPlatform = 'wechat' | 'zhihu' | 'juejin';
 export type PublishThemeKey = 'blue' | 'simple' | 'tech';
@@ -121,14 +122,18 @@ export function buildPlatformHtml(
   platform: PublishPlatform,
   themeKey: PublishThemeKey,
   softLineBreaks?: boolean,
-): { html: string; plain: string; localImgCount: number; refCount: number } {
+): { html: string; plain: string; localImgCount: number; remoteImgCount: number; refCount: number } {
   const host = document.createElement('div');
   host.innerHTML = markdownToCleanHtml(markdown, { renderMath: true, softLineBreaks });
 
   return formatPlatformHost(host, platform, themeKey);
 }
 
-export type PlatformArticle = ReturnType<typeof buildPlatformHtml> & { diagramFallbackCount?: number };
+export type PlatformArticle = Omit<ReturnType<typeof buildPlatformHtml>, 'remoteImgCount'> & {
+  /** 复制后仍依赖网络加载的外链图片张数（旧测试桩可省略） */
+  remoteImgCount?: number;
+  diagramFallbackCount?: number;
+};
 
 export function buildPlatformArticle(
   markdown: string, platform: PublishPlatform, themeKey: PublishThemeKey, signal?: AbortSignal, softLineBreaks?: boolean,
@@ -172,9 +177,12 @@ function formatPlatformHost(
   });
 
   let localImgCount = 0;
+  let remoteImgCount = 0;
   host.querySelectorAll('img').forEach((img) => {
     const src = img.getAttribute('src') || '';
-    if (!/^https?:/i.test(src)) {
+    if (/^https?:/i.test(src)) {
+      remoteImgCount++;
+    } else {
       localImgCount++;
       if (platform === 'wechat') {
         img.replaceWith(document.createTextNode('[本地图片，请在后台重新上传]'));
@@ -368,7 +376,7 @@ function formatPlatformHost(
     `<section style="font-family:-apple-system,BlinkMacSystemFont,PingFang SC,Microsoft YaHei,sans-serif;padding:4px 2px;${TEXT_LAYOUT}">` +
     host.innerHTML +
     '</section>';
-  return { html, plain, localImgCount, refCount: refs.length };
+  return { html, plain, localImgCount, remoteImgCount, refCount: refs.length };
 }
 
 export async function copyRichHtml(html: string, plain: string): Promise<boolean> {
@@ -676,25 +684,71 @@ export function renderQuoteCard(
 
 // ---------- 免 Pandoc 纯前端 Word (.docx) 生成器 ----------
 
-async function wordImage(n: JSONContent, path: string | null): Promise<ImageRun | TextRun> {
+export interface WordExportStats {
+  /** 本次导出复用了几张上传前的本地副本 */
+  reusedLocalCount: number;
+  /** 最终有几张图片未能嵌入（显示为「图片未能嵌入」提示） */
+  missingImageCount: number;
+}
+
+export interface WordExportOptions {
+  /** 当次导出冻结的本地副本候选表；只在用户选择“使用上传前的本地图片”时传入 */
+  localAssets?: LocalAssetSnapshot;
+  /** 导出结束后写入复用张数与未嵌入张数 */
+  stats?: WordExportStats;
+}
+
+function decodeBase64Bytes(base64: string): Uint8Array<ArrayBuffer> {
+  return Uint8Array.from(atob(base64), c => c.charCodeAt(0));
+}
+
+function isWebpBytes(data: Uint8Array): boolean {
+  if (data.byteLength < 12) return false;
+  const view = new DataView(data.buffer, data.byteOffset, data.byteLength);
+  return view.getUint32(0) === 0x52494646 && view.getUint32(8) === 0x57454250;
+}
+
+async function wordImage(
+  n: JSONContent,
+  path: string | null,
+  ctx: { localAssets?: LocalAssetSnapshot; resolver?: LocalAssetResolver | null; stats: WordExportStats },
+): Promise<ImageRun | TextRun> {
   const src = String(n.attrs?.src || '');
   try {
     if (!isAllowedImage(src)) throw new Error();
     const local = resolveLocalFilePath(src, path);
-    let data: Uint8Array<ArrayBuffer>;
+    let data: Uint8Array<ArrayBuffer> | null = null;
+    let reusedLocal = false;
     if (/^data:/i.test(src)) {
-      data = Uint8Array.from(atob(src.slice(src.indexOf(',') + 1)), c => c.charCodeAt(0));
+      data = decodeBase64Bytes(src.slice(src.indexOf(',') + 1));
     } else if (local) {
       const { base64 } = await bridge.readImageBase64(local);
-      data = Uint8Array.from(atob(base64), c => c.charCodeAt(0));
+      data = decodeBase64Bytes(base64);
     } else if (/^https?:\/\//i.test(src)) {
-      const res = await fetch(src, { signal: AbortSignal.timeout(12000) });
-      if (!res.ok) throw new Error();
-      data = new Uint8Array(await res.arrayBuffer());
+      // 当次导出选择使用本地副本时，按指纹读一次上传前的本地字节；未命中或校验失败退回原外链逻辑
+      if (ctx.localAssets?.has(src) && ctx.resolver) {
+        const verified = await ctx.resolver.resolve(src);
+        if (verified?.matched && typeof verified.base64 === 'string' && verified.base64) {
+          try {
+            const bytes = decodeBase64Bytes(verified.base64);
+            if (bytes.byteLength) {
+              data = bytes;
+              reusedLocal = true;
+            }
+          } catch {
+            data = null;
+          }
+        }
+      }
+      if (!data) {
+        const res = await fetch(src, { signal: AbortSignal.timeout(12000) });
+        if (!res.ok) throw new Error();
+        data = new Uint8Array(await res.arrayBuffer());
+      }
     } else throw new Error();
-    // Word 不能直接嵌入 WebP，按文件头识别，避免误信扩展名。
-    const header = new DataView(data.buffer);
-    if ((local || /^data:/i.test(src)) && header.getUint32(0) === 0x52494646 && header.getUint32(8) === 0x57454250) {
+    if (!data || !data.byteLength) throw new Error();
+    // Word 不能直接嵌入 WebP：无论本地、data 还是远程拉到的字节，都按文件头识别并转为 PNG
+    if (isWebpBytes(data)) {
       const img = new Image();
       img.src = URL.createObjectURL(new Blob([data], { type: 'image/webp' }));
       try {
@@ -702,15 +756,16 @@ async function wordImage(n: JSONContent, path: string | null): Promise<ImageRun 
         const canvas = document.createElement('canvas');
         canvas.width = img.naturalWidth;
         canvas.height = img.naturalHeight;
-        const ctx = canvas.getContext('2d');
-        if (!ctx) throw new Error();
-        ctx.drawImage(img, 0, 0);
+        const ctx2d = canvas.getContext('2d');
+        if (!ctx2d) throw new Error();
+        ctx2d.drawImage(img, 0, 0);
         const png = await new Promise<Blob | null>(resolve => canvas.toBlob(resolve, 'image/png'));
         if (!png) throw new Error();
         data = new Uint8Array(await png.arrayBuffer());
       } finally { URL.revokeObjectURL(img.src); }
     }
-    const view = new DataView(data.buffer);
+    if (data.byteLength < 4) throw new Error();
+    const view = new DataView(data.buffer, data.byteOffset, data.byteLength);
     const sig = view.getUint32(0);
     const type = sig === 0x89504e47 ? 'png' : sig >>> 8 === 0xffd8ff ? 'jpg'
       : sig >>> 8 === 0x474946 ? 'gif' : sig >>> 16 === 0x424d ? 'bmp' : null;
@@ -735,9 +790,12 @@ async function wordImage(n: JSONContent, path: string | null): Promise<ImageRun 
     }
     if (!width || !height) throw new Error();
     const scale = Math.min(1, 560 / width, 800 / height);
+    if (reusedLocal) ctx.stats.reusedLocalCount += 1;
     return new ImageRun({ type, data, transformation: { width: width * scale, height: height * scale } });
   } catch {
-    return new TextRun(`[图片未找到: ${n.attrs?.alt || src.slice(0, 120) || '未知图片'}]`);
+    ctx.stats.missingImageCount += 1;
+    // 缺图占位只写安全说明，绝不回退写入图片地址或签名查询串
+    return new TextRun('[图片未能嵌入]');
   }
 }
 
@@ -852,7 +910,12 @@ const HEADING_LEVELS: Record<number, (typeof HeadingLevel)[keyof typeof HeadingL
   6: HeadingLevel.HEADING_6,
 };
 
-export async function exportDocxBytes(input: JSONContent | string, path: string | null = null, softLineBreaks?: boolean): Promise<Uint8Array> {
+export async function exportDocxBytes(
+  input: JSONContent | string,
+  path: string | null = null,
+  softLineBreaks?: boolean,
+  options: WordExportOptions = {},
+): Promise<Uint8Array> {
   const docJson = typeof input === 'string' ? generateJSON(markdownToEditorHtml(input), [
     StarterKit, LineBreakDisplay, ImageExtension.configure({ inline: true, allowBase64: true }),
     TableExtension, RowExtension, CellExtension, HeaderExtension,
@@ -861,19 +924,44 @@ export async function exportDocxBytes(input: JSONContent | string, path: string 
   const images = new Map<JSONContent, ImageRun | TextRun>();
   const diagrams = new Map<JSONContent, WordDiagram>();
   const generateDiagram = createDiagramPngBatch('word');
+  const stats: WordExportStats = options.stats ?? { reusedLocalCount: 0, missingImageCount: 0 };
+  stats.reusedLocalCount = 0;
+  stats.missingImageCount = 0;
+  // 本地副本字节只在这一次导出内临时缓存，结束（成功或失败）立即释放，下次导出重新向后端校验
+  const resolver: LocalAssetResolver | null = options.localAssets
+    ? (options.localAssets.createResolver
+      ? options.localAssets.createResolver()
+      : { resolve: (url: string) => options.localAssets!.resolve(url), dispose: () => {} })
+    : null;
+  const imageCtx = { localAssets: options.localAssets, resolver, stats };
   async function loadImages(node: JSONContent) {
     if (node.type === 'codeBlock' && isMermaidLanguage(node.attrs?.language)) {
       const diagram = await generateDiagram((node.content || []).map(c => c.text || '').join(''));
       if (diagram) diagrams.set(node, diagram);
     }
-    if (node.type === 'image') images.set(node, await wordImage(node, path));
+    if (node.type === 'image') images.set(node, await wordImage(node, path, imageCtx));
     for (const child of node.content || []) await loadImages(child);
   }
-  await loadImages(docJson);
-  const children = wordBlocks(docJson, images, diagrams, softLineBreaks);
-  const doc = new Document({ sections: [{ children }] });
-  const blob = await Packer.toBlob(doc);
-  return new Uint8Array(await blob.arrayBuffer());
+  try {
+    await loadImages(docJson);
+    const children = wordBlocks(docJson, images, diagrams, softLineBreaks);
+    const doc = new Document({ sections: [{ children }] });
+    const blob = await Packer.toBlob(doc);
+    return new Uint8Array(await blob.arrayBuffer());
+  } finally {
+    resolver?.dispose();
+  }
+}
+
+/** 统计正文里需要联网才能显示的外链图片张数（本地与 data 图片不计入，也不当成缺图） */
+export function countExternalImages(markdown: string, softLineBreaks?: boolean): number {
+  const host = document.createElement('div');
+  host.innerHTML = markdownToCleanHtml(markdown, { renderMath: false, softLineBreaks });
+  let count = 0;
+  host.querySelectorAll('img[src]').forEach((img) => {
+    if (/^https?:\/\//i.test(img.getAttribute('src') || '')) count += 1;
+  });
+  return count;
 }
 
 // 只取离线文档中的文字，不把原始节点或属性插入页面。折叠状态不影响导出。

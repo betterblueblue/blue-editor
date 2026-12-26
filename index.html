@@ -356,7 +356,7 @@
         <button type="button" class="ptab active" data-pub="wechat" role="tab" aria-selected="true" aria-controls="pub-pane-wechat" title="公众号 / 知乎 / 掘金">多平台复制</button>
         <button type="button" class="ptab" data-pub="card" role="tab" aria-selected="false" aria-controls="pub-pane-card" title="小红书 / 朋友圈金句卡片">金句卡</button>
         <button type="button" class="ptab" data-pub="image" role="tab" aria-selected="false" aria-controls="pub-pane-image" hidden>导出图片</button>
-        <button type="button" class="ptab" data-pub="export" role="tab" aria-selected="false" aria-controls="pub-pane-export" title="导出 Word / PDF / HTML">文档导出</button>
+        <button type="button" class="ptab" data-pub="export" role="tab" aria-selected="false" aria-controls="pub-pane-export" title="导出 Word / EPUB / HTML / PDF">文档导出</button>
       </div>
       <p id="pub-upload-busy-tip" class="pub-upload-busy hidden" role="status">有图片正在上传，本次按当前内容导出。</p>
 
@@ -471,37 +471,47 @@
       <!-- Tab 4：免 Pandoc 导出 -->
       <div id="pub-pane-export" class="pub-pane hidden">
         <p id="pub-export-tip" class="pub-export-tip hidden">整篇导出图片仅在桌面版（Windows / macOS）可用，当前环境可以继续使用下面的文档导出。</p>
+        <fieldset id="docx-local-copy-choice" class="local-copy-choice hidden">
+          <legend>本次 Word 和 EPUB 导出共用的图片方式</legend>
+          <div id="docx-local-copy-options" class="local-copy-options" tabindex="-1">
+            <label class="local-copy-opt">
+              <input id="docx-local-copy-option-local" type="radio" name="docx-local-copy" value="local">
+              <span>
+                <strong id="docx-local-copy-label">使用上传前的本地图片</strong>
+                <small>本地原图可能没有水印、裁剪或脱敏处理，也可能保留拍摄信息。核验失败时尝试外链。</small>
+              </span>
+            </label>
+            <label class="local-copy-opt">
+              <input id="docx-local-copy-option-remote" type="radio" name="docx-local-copy" value="remote">
+              <span>
+                <strong>仅用外链</strong>
+                <small>只从图床读取，断网或网站限制访问时可能缺图。电子书不会保留图片外链。</small>
+              </span>
+            </label>
+          </div>
+          <p id="docx-local-copy-hint" class="local-copy-hint hidden" role="status" aria-live="polite">请先选择此次导出要使用的图片方式</p>
+        </fieldset>
         <div class="export-grid">
-          <div class="export-item">
-            <h2>Word 文档 (.docx)</h2>
-            <p>内置纯原生生成器，无需安装 Pandoc，直接保留标题层级、列表、代码块、引用与表格。</p>
-            <div id="docx-local-copy-choice" class="local-copy-choice hidden" role="radiogroup" aria-label="Word 里的图床图片使用方式">
-              <label class="local-copy-opt">
-                <input id="docx-local-copy-option-local" type="radio" name="docx-local-copy" value="local">
-                <span>
-                  <strong id="docx-local-copy-label">本次会话刚上传的 0 张图片：使用上传前的本地图片</strong>
-                  <small>避免跨域或离线缺图；本地图片可能不含图床水印、裁剪或脱敏处理，也可能保留原始拍摄信息。</small>
-                </span>
-              </label>
-              <label class="local-copy-opt">
-                <input id="docx-local-copy-option-remote" type="radio" name="docx-local-copy" value="remote">
-                <span>
-                  <strong>仅用外链</strong>
-                  <small>与最终发布内容一致；离线或对方禁止外链时可能缺图。</small>
-                </span>
-              </label>
-            </div>
-            <p id="docx-local-copy-hint" class="local-copy-hint hidden" role="status">请先选择此次导出要使用的图片方式</p>
+          <div class="export-item" data-format="docx">
+            <h2><span class="export-icon" aria-hidden="true"></span><span>Word 文档 (.docx)</span></h2>
+            <p>无需额外安装软件，可保留标题层级、列表、代码块、引用与表格。</p>
+            <p id="docx-export-choice-status" class="export-choice-status hidden" role="status" aria-live="polite"></p>
             <button id="btn-export-docx" type="button" class="primary-btn">导出 Word (.docx)</button>
           </div>
-          <div class="export-item">
-            <h2>单文件网页 (.html)</h2>
-            <p>内联排版样式与本地图片；外链图片仍需要联网才能显示。</p>
+          <div class="export-item" data-format="epub">
+            <h2><span class="export-icon" aria-hidden="true"></span><span>EPUB 电子书 (.epub)</span></h2>
+            <p>自动生成目录，可离线阅读。下载不到的图片会标明缺失。</p>
+            <p id="epub-export-choice-status" class="export-choice-status hidden" role="status" aria-live="polite"></p>
+            <button id="btn-export-epub" type="button" class="primary-btn">导出 EPUB (.epub)</button>
+          </div>
+          <div class="export-item" data-format="html">
+            <h2><span class="export-icon" aria-hidden="true"></span><span>单文件网页 (.html)</span></h2>
+            <p>排版样式与本地图片都保存在网页里。外链图片仍需要联网才能显示。</p>
             <button id="btn-export-html" type="button" class="primary-btn">导出单文件 HTML</button>
           </div>
-          <div class="export-item">
-            <h2>导出 PDF (.pdf)</h2>
-            <p>内置离屏引擎静默直出，无需 WPS / Word / Pandoc，无页眉页脚，自动白底 A4 优雅分页。</p>
+          <div class="export-item" data-format="pdf">
+            <h2><span class="export-icon" aria-hidden="true"></span><span>导出 PDF (.pdf)</span></h2>
+            <p>按白底 A4 纸张分页。使用系统打印时，请关闭页眉和页脚。</p>
             <button id="btn-export-pdf" type="button" class="primary-btn">导出无页眉页脚 PDF</button>
           </div>
         </div>

@@ -5,6 +5,7 @@ import { collectStrictKatexCss } from './publish';
 import { embedArticleDiagramSvgs } from './mermaidExport';
 import { builtinDiagramTheme } from './mermaidTheme';
 import { prepareArticleImages } from './articleImageAssets';
+import { detachImageSources } from './exportImageAssets';
 import type { LocalAssetSnapshot } from '../ui/imageUpload';
 import { migrateSkinId, type SkinId } from '../styles/skins';
 // @ts-ignore Vite ?raw 导入把样式表作为字符串内联
@@ -314,24 +315,6 @@ function abortError(): Error {
 
 function throwIfAborted(signal?: AbortSignal): void {
   if (signal?.aborted) throw abortError();
-}
-
-function detachImageSources(content: DocumentFragment): void {
-  content.querySelectorAll('source').forEach((el) => el.remove());
-  content.querySelectorAll('picture').forEach((picture) => {
-    const img = picture.querySelector('img');
-    if (img) picture.replaceWith(img);
-    else picture.remove();
-  });
-  content.querySelectorAll('img').forEach((img) => {
-    const src = img.getAttribute('src');
-    img.removeAttribute('src');
-    img.removeAttribute('srcset');
-    img.removeAttribute('loading');
-    img.removeAttribute('decoding');
-    img.removeAttribute('referrerpolicy');
-    if (src !== null) img.setAttribute('data-blue-src', src);
-  });
 }
 
 function neutralizeLinks(content: DocumentFragment): void {

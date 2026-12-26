@@ -1057,6 +1057,83 @@ async function pressCdpKey(cdp, { key, code, vk, modifiers = 0 }) {
   });
 }
 
+async function clickExportControl(cdp, selector) {
+  const point = await cdp.evaluate(`(() => {
+    const el = document.querySelector(${JSON.stringify(selector)});
+    el.scrollIntoView({ block: 'center', behavior: 'instant' });
+    const r = el.getBoundingClientRect();
+    const x = r.left + r.width / 2, y = r.top + r.height / 2;
+    return el.contains(document.elementFromPoint(x, y)) ? { x, y } : null;
+  })()`);
+  if (!point) throw new Error(`无法点击 ${selector}`);
+  for (const type of ['mousePressed', 'mouseReleased']) {
+    await cdp.send('Input.dispatchMouseEvent', { type, ...point, button: 'left', buttons: type === 'mousePressed' ? 1 : 0, clickCount: 1 });
+  }
+  await waitForLayoutSettled(cdp);
+}
+
+async function checkDocumentExport(cdp) {
+  // 浏览器拖入的文档没有路径。只在临时页面模拟一次读文件，随后立即撤掉，图片由本地画布生成。
+  await cdp.evaluate(`(async () => {
+    const app = window.__blueV1;
+    if ('__TAURI_INTERNALS__' in window) throw new Error('导出体检只能在独立浏览器中运行');
+    const path = '/health/export.md';
+    const canvas = document.createElement('canvas');
+    canvas.width = canvas.height = 1;
+    const url = canvas.toDataURL();
+    const content = '# 导出体检\\n\\n![插图](' + url + ')';
+    let tab;
+    try {
+      window.__TAURI_INTERNALS__ = { invoke: async (cmd, args) => {
+        delete window.__TAURI_INTERNALS__;
+        if (cmd !== 'read_text_file' || args.path !== path) throw new Error('出现意外的文件请求');
+        return { path, name: 'export.md', content, encoding: 'utf-8', eol: 'LF' };
+      }};
+      tab = await app.openFileByPath(path);
+    } finally { delete window.__TAURI_INTERNALS__; }
+    if (tab?.path !== path) throw new Error('未打开导出体检文档');
+    app.imageUpload.registry.add({ tabId: tab.id, docPath: path, loadGen: app.editor.getDocumentGeneration(),
+      nodeToken: 'health-export', url, relPath: 'export.assets/test.png', sha1: '0'.repeat(40), size: 1 });
+    app.openPublishDialog('card');
+  })()`);
+  try {
+    await sleep(450);
+    await clickExportControl(cdp, '.ptab[data-pub="export"]');
+    const locked = await cdp.evaluate(`(() => {
+      const group = document.getElementById('docx-local-copy-choice');
+      return !!document.querySelector('.ptab.active[data-pub="export"]') && group.getClientRects().length > 0
+        && !group.querySelector(':checked') && ['docx','epub'].every(f => document.getElementById('btn-export-' + f).disabled)
+        && ['html','pdf'].every(f => !document.getElementById('btn-export-' + f).disabled);
+    })()`);
+    if (!locked) throw new Error('未选择图片方式时，应只禁用 Word 和 EPUB');
+    await clickExportControl(cdp, '#docx-local-copy-option-remote');
+    const result = await cdp.evaluate(`(() => {
+      const pane = document.getElementById('pub-pane-export');
+      const grid = pane.querySelector('.export-grid');
+      const cards = [...grid.querySelectorAll('.export-item')];
+      const rects = cards.map(el => el.getBoundingClientRect());
+      const columns = getComputedStyle(grid).gridTemplateColumns;
+      const problems = [];
+      if (!pane.querySelector('#docx-local-copy-option-remote:checked')) problems.push('未选中仅用外链');
+      if (cards.map(el => el.dataset.format).join() !== 'docx,epub,html,pdf' || columns.split(' ').length !== 2) problems.push('四张卡片应按顺序排成两列');
+      if ([pane, grid, ...cards, ...pane.querySelectorAll('fieldset, button')].some(el => el.scrollWidth > el.clientWidth + 1)) problems.push('导出页存在横向溢出');
+      rects.forEach((r, i) => {
+        if (!r.width || !r.height || rects.slice(i + 1).some(s => r.left < s.right && s.left < r.right && r.top < s.bottom && s.top < r.bottom)) problems.push('卡片重叠或不可见');
+        const btn = cards[i].querySelector('button');
+        btn.scrollIntoView({ block: 'center', behavior: 'instant' });
+        const b = btn.getBoundingClientRect();
+        const bounds = pane.getBoundingClientRect();
+        if (btn.disabled || b.top < bounds.top - 1 || b.bottom > bounds.bottom + 1 ||
+            !btn.contains(document.elementFromPoint(b.left + b.width / 2, b.top + b.height / 2))) problems.push(btn.id + ' 未启用或无法命中');
+      });
+      return { problems, columns };
+    })()`);
+    return { pass: !result.problems.length, problems: result.problems, summary: `文档导出四卡 ${result.columns}，图片选择与按钮命中已检查` };
+  } finally {
+    await cdp.evaluate(`document.getElementById('publish-dialog').close(); window.__blueV1.imageUpload.registry.removeByNode('health-export')`);
+  }
+}
+
 async function checkQuoteCardFlow(cdp) {
   const target = await cdp.evaluate(`(() => {
     const root = document.querySelector('.ProseMirror');
@@ -1998,6 +2075,9 @@ async function main() {
                 problems.push('[停靠交互] 第 4 项未通过，跳过右停靠复测，交互检查未执行');
               }
             }
+            const exported = await attempt(() => checkDocumentExport(cdp));
+            if (!exported.pass) problems.push(...exported.problems.map(p => `[文档导出] ${p}`));
+            else summaries.push(exported.summary);
             // 右停靠两组第 2 项必须同时满足：静态与首帧通过、交互检查确实跑完（pass 为真、完成标记为真）且没有任何问题
             const interactionPass = viewport.dock === 'left'
               || (extra !== null && extra.pass === true && Array.isArray(extra.problems) && extra.problems.length === 0 && extra.details?.completed === true);

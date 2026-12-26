@@ -1,4 +1,4 @@
-// 发布工作台：一稿多发复制、金句卡片与 Word / PDF / HTML 导出
+// 发布工作台：一稿多发复制、金句卡片与 Word / EPUB / PDF / HTML 导出
 // 只通过 initPublishDialog 注入的 getter 访问编辑器，不反向依赖 main.ts
 
 import { bridge, isMac, isTauri } from '../services/bridge';
@@ -26,6 +26,7 @@ import {
 } from './imageUpload';
 import { SKINS, migrateSkinId, type SkinId } from '../styles/skins';
 import { $ } from './dom';
+import { sourcePlainText } from './tabSafety';
 import {
   bindArticleImagePaneEvents,
   clearArticleImage,
@@ -116,18 +117,21 @@ function currentPersistedSkin(): string {
 
 type LocalCopyChoice = 'local' | 'remote';
 // 只在本次打开发布弹窗期间有效，不写入任何全局设置；有本地副本候选时默认保持未选择，等用户当次明确选择
-let docxLocalCopyChoice: LocalCopyChoice | null = null;
+let documentLocalCopyChoice: LocalCopyChoice | null = null;
 let aimgLocalCopyChoice: LocalCopyChoice | null = null;
 let uploadPendingSubscribed = false;
+let documentExporting = false;
 
 function resetLocalCopyChoices(): void {
-  docxLocalCopyChoice = null;
+  documentLocalCopyChoice = null;
   aimgLocalCopyChoice = null;
+  syncLocalCopyRadios();
+  refreshExportChoiceStatus(null, 0);
 }
 
 function syncLocalCopyRadios(): void {
   document.querySelectorAll<HTMLInputElement>('input[name="docx-local-copy"]').forEach((input) => {
-    input.checked = docxLocalCopyChoice !== null && input.value === docxLocalCopyChoice;
+    input.checked = documentLocalCopyChoice !== null && input.value === documentLocalCopyChoice;
   });
   document.querySelectorAll<HTMLInputElement>('input[name="aimg-local-copy"]').forEach((input) => {
     input.checked = aimgLocalCopyChoice !== null && input.value === aimgLocalCopyChoice;
@@ -136,6 +140,19 @@ function syncLocalCopyRadios(): void {
 
 function hasLocalCopyCandidates(doc: { localAssets?: LocalAssetSnapshot }): boolean {
   return (doc.localAssets?.urls.length ?? 0) > 0;
+}
+
+function refreshExportChoiceStatus(choice: LocalCopyChoice | null, count: number): void {
+  const text = count > 0 && choice !== null
+    ? (choice === 'local' ? '本次使用本地原图' : '本次仅用外链')
+    : '';
+  for (const id of ['docx-export-choice-status', 'epub-export-choice-status']) {
+    const el = document.getElementById(id);
+    if (el) {
+      el.textContent = text;
+      el.classList.toggle('hidden', !text);
+    }
+  }
 }
 
 function refreshExportLocalCopyUi(doc: { localAssets?: LocalAssetSnapshot }): void {
@@ -147,15 +164,18 @@ function refreshExportLocalCopyUi(doc: { localAssets?: LocalAssetSnapshot }): vo
   const aimgLabel = document.getElementById('aimg-local-copy-label');
   if (docxLabel) docxLabel.textContent = label;
   if (aimgLabel) aimgLabel.textContent = label;
-  // 有本地副本候选但用户还没选择：Word 导出暂不可提交，并明确提示先选择图片方式
-  const needChoice = count > 0 && docxLocalCopyChoice === null;
-  const docxBtn = document.getElementById('btn-export-docx') as HTMLButtonElement | null;
-  if (docxBtn) docxBtn.disabled = needChoice;
+  // 有本地副本候选但用户还没选择：Word 与 EPUB 暂不可提交，并明确提示先选择图片方式
+  const needChoice = count > 0 && documentLocalCopyChoice === null;
+  for (const id of ['btn-export-docx', 'btn-export-epub']) {
+    const btn = document.getElementById(id) as HTMLButtonElement | null;
+    if (btn) btn.disabled = documentExporting || needChoice;
+  }
   const hint = document.getElementById('docx-local-copy-hint');
   if (hint) {
     hint.textContent = needChoice ? '请先选择此次导出要使用的图片方式' : '';
     hint.classList.toggle('hidden', !needChoice);
   }
+  refreshExportChoiceStatus(documentLocalCopyChoice, count);
   syncLocalCopyRadios();
 }
 
@@ -231,11 +251,17 @@ export function switchPublishTab(name: PublishTab): void {
   }
 }
 
+function cloneEditorDom(): HTMLElement | null {
+  const dom = d().isSourceMode() ? null : d().getEditorDom();
+  // 在惰性文档里保留打印内容，避免活动文档为克隆的破图重发请求。
+  return dom ? document.createElement('template').content.ownerDocument.importNode(dom, true) as HTMLElement : null;
+}
+
 function captureDocument(includeDom = false) {
   const { id, title, path } = d().getActiveTab();
   const markdown = d().getMarkdown();
   // 富文本打印需要保留公式和代码高亮，不能在选择保存位置后再读编辑器。
-  const editorDom = includeDom && !d().isSourceMode() ? d().getEditorDom()?.cloneNode(true) as HTMLElement : null;
+  const editorDom = includeDom ? cloneEditorDom() : null;
   // 随当前导出正文冻结一份只读候选记录：之后继续改稿不会影响本次导出
   const localAssets = freezeLocalAssetSnapshot({
     tabId: id ?? '',
@@ -266,8 +292,8 @@ export function invalidatePublish() {
   $('pub-preview')?.replaceChildren();
   if (dlg?.open) dlg.close();
 }
-function blocked() {
-  if (!d().isLargeFile?.() && d().prepare?.() === false) return true;
+function blocked(prepare = true) {
+  if (prepare && !d().isLargeFile?.() && d().prepare?.() === false) return true;
   if (!d().isLargeFile?.()) return false;
   d().showToast('大文件暂不支持整篇导出或发布，请先拆分');
   return true;
@@ -366,19 +392,19 @@ function refreshCardCanvas(): void {
 
 export function openPublishDialog(initialTab: PublishTab = 'wechat', seedText?: string): void {
   if (blocked()) return;
+  openPublishDialogWithSnapshot(initialTab, captureDocument(true), seedText);
+}
+
+function openPublishDialogWithSnapshot(initialTab: PublishTab, doc: PublishDocument, seedText?: string): void {
   syncArticleImageAvailability();
   const dlg = $<HTMLDialogElement>('publish-dialog');
-  const tab: PublishTab = initialTab === 'image' && !supportsArticleImage() ? 'export' : initialTab;
-  const imageFastPath = tab === 'image';
-  // 打开弹窗时一次性冻结同一份文档快照：Markdown、克隆的渲染 DOM、文档路径与候选本地副本表
-  // 长图直达同样冻结富文本 DOM，之后切到 PDF / Word 不会补读正在编辑的正文
-  const doc = captureDocument(true);
+  const tab = initialTab === 'image' && !supportsArticleImage() ? 'export' : initialTab;
+  const fastPath = tab === 'image' || tab === 'export';
   // 每次打开都回到未选择状态：有本地副本候选时保持未选择，必须由用户当次明确选择图片方式
   resetLocalCopyChoices();
-  syncLocalCopyRadios();
   refreshExportLocalCopyUi(doc);
 
-  if (imageFastPath) {
+  if (fastPath) {
     previewSequence++;
     previewController?.abort();
     previewController = undefined;
@@ -391,7 +417,8 @@ export function openPublishDialog(initialTab: PublishTab = 'wechat', seedText?: 
   const cardTextEl = $<HTMLTextAreaElement>('card-text');
   const cardAuthorEl = $<HTMLInputElement>('card-author');
   const selected = seedText || d().getSelectionText();
-  const fallback = d().getEditorText().split('\n').find((l) => l.trim().length > 8) || '';
+  const fallback = selected ? '' : (d().isSourceMode() ? sourcePlainText(doc.markdown) : d().getEditorText())
+    .split('\n').find((l) => l.trim().length > 8) || '';
   cardTextEl.value = (selected || fallback).trim();
   cardAuthorEl.value = `《${doc.title.replace(/\.[^.]+$/, '')}》`;
   renderCardSkinPicker(migrateSkinId(document.documentElement.dataset.skin || d().getFallbackSkin()));
@@ -399,7 +426,7 @@ export function openPublishDialog(initialTab: PublishTab = 'wechat', seedText?: 
 
   dlg.showModal();
   refreshUploadBusyTip();
-  if (imageFastPath) switchPublishTab('image');
+  if (fastPath) switchPublishTab(tab);
 }
 
 /** 仅当用户明确点击「整理排版」时才重新采集当前文档；其它页签切换一律沿用打开时的冻结快照 */
@@ -407,6 +434,8 @@ export function recapturePublishSnapshot(): void {
   const dlg = $<HTMLDialogElement>('publish-dialog');
   if (!dlg.open || !preview) return;
   const doc = captureDocument(true);
+  // 换新快照时先清零所有当次同意（哪怕候选数没变），避免把旧稿的同意套给新稿
+  resetLocalCopyChoices();
   refreshExportLocalCopyUi(doc);
   if (currentTab === 'wechat' || preview.articleStarted) {
     refreshPublishPreview(doc);
@@ -417,6 +446,31 @@ export function recapturePublishSnapshot(): void {
       else showArticleImage(articleSnapshot(preview));
     }
   }
+}
+
+function defaultExportBase(title: string): string {
+  const trimmed = title.trim().replace(/^.*[\\/]/, '').replace(/[:*?"<>|]/g, '_').replace(/\.(md|markdown|mdown|txt)$/i, '').trim();
+  return trimmed || '未命名';
+}
+
+function epubErrorMessage(error: unknown): string {
+  const msg = error instanceof Error ? error.message : '';
+  if (msg.includes('当前文档为空')) return '当前文档为空，暂无可导出的内容';
+  if (msg.includes('过大') || msg.includes('内容过多')) return '电子书过大，请压缩图片或分篇导出';
+  return '导出 EPUB 失败，请重试';
+}
+
+function epubSuccessMessage(stats: {
+  reusedLocalCount: number;
+  missingImageCount: number;
+  diagramFallbackCount: number;
+  mathFallbackCount: number;
+}, saved: boolean): string {
+  let message = saved ? 'EPUB 电子书已保存' : 'EPUB 电子书已开始下载';
+  message += `，复用了 ${stats.reusedLocalCount} 张本地副本，${stats.missingImageCount} 张图片未能嵌入`;
+  if (stats.diagramFallbackCount > 0) message += `，${stats.diagramFallbackCount} 张图表保留源码`;
+  if (stats.mathFallbackCount > 0) message += `，${stats.mathFallbackCount} 个公式保留原文`;
+  return message;
 }
 
 async function pickExportPath(name: string, filter: string, extension: string) {
@@ -433,51 +487,100 @@ async function pickExportPath(name: string, filter: string, extension: string) {
   }
 }
 
-export async function handleExportDocx(): Promise<void> {
-  if (blocked()) return;
+/** 命令面板直达文档导出：先冻结一次同一时点的稿件与候选，再决定直达还是打开导出页选择图片方式 */
+function prepareDocumentExport(): PublishDocument | null {
+  const dlg = $<HTMLDialogElement>('publish-dialog');
+  if (dlg.open) return preview;
+  let probe: PublishDocument;
+  try {
+    probe = captureDocument(false);
+  } catch (error) {
+    // committedMarkdown 在准备失败时已提示用户，直接停止本次命令。
+    if (error instanceof Error && error.message === '请先完成当前编辑') return null;
+    throw error;
+  }
+  if (hasLocalCopyCandidates(probe)) {
+    openPublishDialogWithSnapshot('export', { ...probe, editorDom: cloneEditorDom() });
+    const options = document.getElementById('docx-local-copy-options');
+    options?.focus();
+    d().showToast('请先选择此次导出要使用的图片方式');
+    return null;
+  }
+  return probe;
+}
+
+async function handleDocumentExport(format: 'docx' | 'epub'): Promise<void> {
+  if (documentExporting) return;
   const dlg = $<HTMLDialogElement>('publish-dialog');
   const dialogOpen = dlg.open;
-  // 命令面板直出 Word：当前文档存在可用本地副本候选时，先打开发布弹窗切到文档导出页让用户明确选择
-  if (!dialogOpen) {
-    const probe = captureDocument(false);
-    if (hasLocalCopyCandidates(probe)) {
-      openPublishDialog('export');
-      d().showToast('请先选择此次导出要使用的图片方式');
-      return;
-    }
-  }
-  const tab = exportDocument(!dialogOpen ? false : true);
-  const hasCandidates = hasLocalCopyCandidates(tab);
-  if (dialogOpen && hasCandidates && docxLocalCopyChoice === null) {
+  // 直达命令采集正文时由 committedMarkdown 准备编辑器，沿用弹窗快照时才需单独准备。
+  if (blocked(dialogOpen)) return;
+  const doc = prepareDocumentExport();
+  if (!doc) return;
+  const hasCandidates = hasLocalCopyCandidates(doc);
+  const choice = dialogOpen ? documentLocalCopyChoice : null;
+  if (hasCandidates && choice === null) {
     d().showToast('请先选择此次导出要使用的图片方式');
     return;
   }
-  // 在选保存路径之前冻结本次图片方式决定：选完路径返回后只使用这份决定与冻结正文，不再读取弹窗里的全局状态
-  const chosenLocalAssets = dialogOpen && docxLocalCopyChoice === 'local' && hasCandidates && tab.localAssets
-    ? tab.localAssets : undefined;
-  const defName = tab.title.replace(/\.[^.]+$/, '') + '.docx';
-  const picked = await pickExportPath(defName, 'Word 文档', 'docx');
-  if (!picked) return;
+  // 第一次 await 之前逐字段冻结本次任务：之后弹窗关闭、切换文稿、改选择或迟到上传都不影响已启动的任务
+  const task = {
+    title: doc.title,
+    markdown: doc.markdown,
+    filePath: doc.filePath,
+    softLineBreaks: doc.softLineBreaks,
+    choice: hasCandidates ? choice : null,
+    localAssets: hasCandidates && choice === 'local' ? doc.localAssets : undefined,
+  } as const;
+  documentExporting = true;
+  refreshExportLocalCopyUi(doc);
   try {
-    const stats: WordExportStats = { reusedLocalCount: 0, missingImageCount: 0 };
-    const soft = breakArgs(tab);
-    const bytes = await exportDocxBytes(tab.markdown, tab.filePath, soft.length ? soft[0] : undefined, {
-      ...(chosenLocalAssets ? { localAssets: chosenLocalAssets } : {}),
-      stats,
-    });
-    await bridge.writeBinaryFile(picked, bytes);
-    let message = 'Word 文档已保存';
-    if (stats.reusedLocalCount > 0 && stats.missingImageCount > 0) {
-      message = `Word 文档已保存：复用 ${stats.reusedLocalCount} 张本地副本，${stats.missingImageCount} 张图片未能嵌入`;
-    } else if (stats.reusedLocalCount > 0) {
-      message = `Word 文档已保存：复用了 ${stats.reusedLocalCount} 张本地副本`;
-    } else if (stats.missingImageCount > 0) {
-      message = `Word 文档已保存，但有 ${stats.missingImageCount} 张图片未能嵌入`;
+    const isEpub = format === 'epub';
+    const defName = `${defaultExportBase(task.title)}.${format}`;
+    const picked = await pickExportPath(defName, isEpub ? 'EPUB 电子书' : 'Word 文档', format);
+    if (!picked) return;
+    if (isEpub) {
+      const { exportEpubBytes } = await import('../services/epub');
+      const { bytes, stats } = await exportEpubBytes({
+        title: task.title,
+        markdown: task.markdown,
+        filePath: task.filePath,
+        softLineBreaks: task.softLineBreaks === true,
+      }, task.localAssets ? { localAssets: task.localAssets } : undefined);
+      await bridge.writeBinaryFile(picked, bytes);
+      d().showToast(epubSuccessMessage(stats, isTauri()));
+    } else {
+      const stats: WordExportStats = { reusedLocalCount: 0, missingImageCount: 0 };
+      const bytes = await exportDocxBytes(task.markdown, task.filePath, task.softLineBreaks, {
+        ...(task.localAssets ? { localAssets: task.localAssets } : {}),
+        stats,
+      });
+      await bridge.writeBinaryFile(picked, bytes);
+      let message = 'Word 文档已保存';
+      if (stats.reusedLocalCount > 0 && stats.missingImageCount > 0) {
+        message = `Word 文档已保存：复用 ${stats.reusedLocalCount} 张本地副本，${stats.missingImageCount} 张图片未能嵌入`;
+      } else if (stats.reusedLocalCount > 0) {
+        message = `Word 文档已保存：复用了 ${stats.reusedLocalCount} 张本地副本`;
+      } else if (stats.missingImageCount > 0) {
+        message = `Word 文档已保存，但有 ${stats.missingImageCount} 张图片未能嵌入`;
+      }
+      d().showToast(message);
     }
-    d().showToast(message);
-  } catch {
-    d().showToast('Word 文档未保存，请检查保存位置后重试');
+  } catch (error) {
+    d().showToast(format === 'epub' ? epubErrorMessage(error) : 'Word 文档未保存，请检查保存位置后重试');
+  } finally {
+    documentExporting = false;
+    // 按当前最新弹窗状态重新同步按钮，绝不把旧选择恢复到新打开的弹窗里
+    refreshExportLocalCopyUi(preview ?? {});
   }
+}
+
+export async function handleExportDocx(): Promise<void> {
+  await handleDocumentExport('docx');
+}
+
+export async function handleExportEpub(): Promise<void> {
+  await handleDocumentExport('epub');
 }
 
 export function showExportProgress(title: string, percent: number, text: string): void {
@@ -738,7 +841,6 @@ export function bindPublishDialogEvents(): void {
     previewController = undefined;
     preview = null;
     resetLocalCopyChoices();
-    syncLocalCopyRadios();
     clearArticleImage();
     refreshRemoteImageHint(0);
     refreshUploadBusyTip();
@@ -750,9 +852,10 @@ export function bindPublishDialogEvents(): void {
   }
   document.querySelectorAll<HTMLInputElement>('input[name="docx-local-copy"]').forEach((input) => {
     input.addEventListener('change', () => {
-      if (!input.checked) return;
-      docxLocalCopyChoice = input.value === 'remote' ? 'remote' : 'local';
-      if (preview) refreshExportLocalCopyUi(preview);
+      const dlg = $<HTMLDialogElement>('publish-dialog');
+      if (!dlg.open || !input.checked || !preview || !hasLocalCopyCandidates(preview)) return;
+      documentLocalCopyChoice = input.value === 'remote' ? 'remote' : input.value === 'local' ? 'local' : null;
+      refreshExportLocalCopyUi(preview);
     });
   });
   document.querySelectorAll<HTMLInputElement>('input[name="aimg-local-copy"]').forEach((input) => {
@@ -825,6 +928,7 @@ export function bindPublishDialogEvents(): void {
   });
 
   $('btn-export-docx').addEventListener('click', () => void handleExportDocx());
+  $('btn-export-epub').addEventListener('click', () => void handleExportEpub());
   $('btn-export-html').addEventListener('click', () => void handleExportHtml());
   $('btn-export-pdf').addEventListener('click', () => void handleExportPdf());
 }

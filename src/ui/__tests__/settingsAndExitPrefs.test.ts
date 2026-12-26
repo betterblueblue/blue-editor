@@ -1623,6 +1623,8 @@ describe('本机图床自动上传（PicGo / PicList）设置与主流程联动'
     expect($<HTMLInputElement>('docx-local-copy-option-local').checked).toBe(false);
     expect($<HTMLInputElement>('docx-local-copy-option-remote').checked).toBe(false);
     expect($<HTMLButtonElement>('btn-export-docx').disabled).toBe(true);
+    expect($<HTMLButtonElement>('btn-export-epub').disabled).toBe(true);
+    expect(document.getElementById('docx-local-copy-choice')?.querySelector('legend')?.textContent).toBe('本次 Word 和 EPUB 导出共用的图片方式');
     $<HTMLDialogElement>('publish-dialog').close();
   });
 });

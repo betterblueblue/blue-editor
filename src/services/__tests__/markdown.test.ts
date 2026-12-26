@@ -1735,3 +1735,210 @@ describe('普通围栏代码含引用前缀的 ``` 行不干扰外层居中与 M
     }
   });
 });
+describe('markdownToEpubFragment EPUB 专用解析', () => {
+  it('被拒绝的图片生成无地址无 alt 的标记，不泄露原 alt 与地址，也不碰代码与转义示例', async () => {
+    const { markdownToEpubFragment } = await import('../markdown');
+    const md = [
+      '![TOKEN_A](//invalid.test/x?a=b)',
+      '',
+      '![TOKEN_B](javascript:bad)',
+      '',
+      '![TOKEN_C](data:image/svg+xml;base64,AAA)',
+      '',
+      '![TOKEN_D]()',
+      '',
+      '![TOKEN_E](<> "标题")',
+      '',
+      '![TOKEN_F][bad]',
+      '',
+      '![TOKEN_G][]',
+      '',
+      '![TOKEN_H]',
+      '',
+      '<img src="javascript:bad" alt="TOKEN_I">',
+      '',
+      '<img src="https://cdn.test/x.png?sig=SECRET" alt="TOKEN_J">',
+      '',
+      '![TOKEN_K](javascript:bad "title")',
+      '',
+      '![正常](https://cdn.test/ok.png?sig=OK "标题")',
+      '',
+      '转义 \\![TOKEN_L](javascript:bad)',
+      '',
+      '`![TOKEN_M](javascript:bad)`',
+      '',
+      '[bad]: javascript:bad?x=1',
+      '[TOKEN_G]: //invalid.test/g.png?a=b',
+      '[TOKEN_H]: javascript:bad?h=1',
+    ].join('\n');
+    const fragment = markdownToEpubFragment(md, false);
+    const html = [...fragment.childNodes].map((n) => (n.nodeType === 1 ? (n as Element).outerHTML : '')).join('');
+    expect(html).not.toContain('TOKEN_A');
+    expect(html).not.toContain('TOKEN_B');
+    expect(html).not.toContain('TOKEN_C');
+    expect(html).not.toContain('TOKEN_D');
+    expect(html).not.toContain('TOKEN_E');
+    expect(html).not.toContain('TOKEN_F');
+    expect(html).not.toContain('TOKEN_G');
+    expect(html).not.toContain('TOKEN_H');
+    expect(html).not.toContain('TOKEN_K');
+    expect(html).not.toContain('javascript:bad?x=1');
+    expect(html).not.toContain('invalid.test');
+    // 原始 HTML 的 <img> 也会进入同一资源阶段：非法 src 被移除，合法 src 保留，alt 由后续净化剥离
+    const rawImgs = [...fragment.querySelectorAll('img')].filter((img) => img.hasAttribute('alt'));
+    expect(rawImgs.map((img) => img.getAttribute('alt'))).toEqual(['TOKEN_I', 'TOKEN_J']);
+    expect(rawImgs[0].hasAttribute('src')).toBe(false);
+    expect(rawImgs[1].getAttribute('src')).toContain('cdn.test/x.png');
+    const imgs = [...fragment.querySelectorAll('img')].filter((img) => !img.hasAttribute('alt'));
+    expect(imgs.length).toBeGreaterThanOrEqual(10);
+    for (const img of imgs) {
+      expect(img.hasAttribute('title')).toBe(false);
+    }
+    const valid = imgs.find((img) => (img.getAttribute('src') || '').includes('ok.png'));
+    expect(valid).toBeTruthy();
+    const code = fragment.querySelector('code');
+    expect(code?.textContent).toBe('![TOKEN_M](javascript:bad)');
+    expect(fragment.textContent).toContain('TOKEN_L');
+  });
+
+  it('折叠块继承正文图片和链接，局部定义不传给同级块', async () => {
+    const { markdownToEpubFragment } = await import('../markdown');
+    const blocks = ['一', '二'].map((label, index) => `<details><summary>${label}</summary>\n\n![图][p] [链接][l] [局部][x]\n\n${index ? '' : '[x]: https://local.test/x\n[p]: https://ignored.test/p\n\n'}</details>`);
+    const fragment = markdownToEpubFragment([...blocks, '[p]: https://cdn.test/p.png\n[l]: https://example.org/link'].join('\n\n'), false);
+    expect([...fragment.querySelectorAll('img')].map(img => img.getAttribute('src'))).toEqual(Array(2).fill('https://cdn.test/p.png'));
+    expect(fragment.querySelectorAll('a[href="https://example.org/link"]')).toHaveLength(2);
+    expect(fragment.querySelectorAll('a[href="https://local.test/x"]')).toHaveLength(1);
+  });
+
+  it('正文和同级折叠块的脚注分别使用定义处的图片和链接', async () => {
+    const { markdownToEpubFragment } = await import('../markdown');
+    const blocks = ['a', 'b'].map(id => [
+      `<details><summary>${id}</summary>`, `见[^${id}]`,
+      `[^${id}]: ![图][p] [参考][q] ![外图][pic] [外链][url]`,
+      `[p]: ${id}.png\n[q]: https://example.org/${id}`, '</details>',
+    ].join('\n\n'));
+    const fragment = markdownToEpubFragment([...blocks, '正文[^main]', '[^main]: ![外图][pic] [外链][url]',
+      '[pic]: main.png\n[url]: https://example.org/main'].join('\n\n'), false);
+    for (const id of ['a', 'b', 'main']) {
+      const note = fragment.querySelector(`[data-epub-footnote="${id}"]`)!;
+      const ids = id === 'main' ? [id] : [id, 'main'];
+      expect([...note.querySelectorAll('img')].map(img => img.getAttribute('src'))).toEqual(ids.map(i => `${i}.png`));
+      for (const i of ids) expect(note.querySelector(`a[href="https://example.org/${i}"]`)).toBeTruthy();
+    }
+  });
+
+  it('只给 EPUB 保留表题和合法有符号整数列表编号', async () => {
+    const { markdownToEpubFragment, markdownToCleanHtml } = await import('../markdown');
+    const md = '<div><table><caption id="cap">表</caption><tr><td>值</td></tr></table>' + ['5', '-2', '0', '2.5', '5a', '1000000000', '-1000000000'].map(n => `<ol start="${n}"><li>内容</li></ol>`).join('') + '</div>';
+    const fragment = markdownToEpubFragment(md, false);
+    expect(fragment.querySelector('caption')?.id).toBe('cap');
+    expect([...fragment.querySelectorAll('ol[start]')].map(el => el.getAttribute('start'))).toEqual(['5', '-2', '0']);
+    expect(markdownToCleanHtml(md)).not.toMatch(/<caption| start=/);
+  });
+
+  it('脚注定义在前或在后均可解析，按首次引用编号，支持重复定义、未定义引用与未引用定义', async () => {
+    const { markdownToEpubFragment } = await import('../markdown');
+    const md = [
+      '定义在后[^later] 和[^1]。',
+      '',
+      '再次[^1] 未定义[^missing]。',
+      '',
+      '[^1]: 第一条 **加粗**',
+      '    第二行 ![图](https://cdn.test/f.png?sig=SECRET)',
+      '',
+      '[^later]: 后置定义',
+      '',
+      '[^1]: 重复定义正文',
+      '',
+      '[^unused]: 未引用定义内容',
+    ].join('\n');
+    const fragment = markdownToEpubFragment(md, false);
+    const refs = [...fragment.querySelectorAll('sup[data-epub-noteref]')];
+    expect(refs.map((ref) => ref.getAttribute('data-epub-noteref'))).toEqual(['later', '1', '1']);
+    expect(refs.map((ref) => ref.textContent)).toEqual(['1', '2', '2']);
+    const container = fragment.querySelector('[data-epub-footnotes]');
+    expect(container).not.toBeNull();
+    const asides = [...container!.querySelectorAll('aside[data-epub-footnote]')];
+    expect(asides.map((el) => el.getAttribute('data-epub-footnote'))).toEqual(['later', '1']);
+    const firstBody = asides[1];
+    expect(firstBody.querySelector('strong')?.textContent).toBe('加粗');
+    expect(firstBody.querySelector('br')).not.toBeNull();
+    expect(firstBody.querySelector('img')?.getAttribute('src')).toBe('https://cdn.test/f.png?sig=SECRET');
+    expect(fragment.textContent).toContain('[^1]: 重复定义正文');
+    expect(fragment.textContent).toContain('[^unused]: 未引用定义内容');
+    expect(fragment.textContent).toContain('[^missing]');
+    expect(fragment.querySelectorAll('sup[data-epub-noteref]')).toHaveLength(3);
+  });
+
+  it('脚注定义正文禁用递归脚注，图片仍进入资源阶段', async () => {
+    const { markdownToEpubFragment } = await import('../markdown');
+    const md = '引用[^a]\n\n[^a]: 见 [^b] 和 ![图](https://cdn.test/a.png)\n\n[^b]: 另一条';
+    const fragment = markdownToEpubFragment(md, false);
+    const refs = [...fragment.querySelectorAll('sup[data-epub-noteref]')];
+    expect(refs).toHaveLength(1);
+    expect(refs[0].getAttribute('data-epub-noteref')).toBe('a');
+    const aside = fragment.querySelector('aside[data-epub-footnote="a"]')!;
+    expect(aside.textContent).toContain('[^b]');
+    expect(aside.querySelector('img')?.getAttribute('src')).toBe('https://cdn.test/a.png');
+  });
+
+  it('保留公式占位而不生成通用双层 KaTeX 输出', async () => {
+    const { markdownToEpubFragment } = await import('../markdown');
+    const fragment = markdownToEpubFragment('行内 $x^2$ 与块公式：\n\n$$ \\frac{a}{b} $$', false);
+    expect(fragment.querySelector('.katex')).toBeNull();
+    expect(fragment.querySelector('.katex-html')).toBeNull();
+    const placeholders = [...fragment.querySelectorAll('[data-latex]')];
+    expect(placeholders.map((el) => el.getAttribute('data-latex'))).toEqual(['x^2', '\\frac{a}{b}']);
+    expect(placeholders[1].getAttribute('data-type')).toBe('math-block');
+  });
+
+  it('details 展开为 callout，summary 转首段加粗，嵌套 details 递归展开并保留公式与图片', async () => {
+    const { markdownToEpubFragment } = await import('../markdown');
+    const md = [
+      '前文',
+      '',
+      '<details open><summary>外层标题</summary>',
+      '外层正文 **粗体** $x^2$',
+      '',
+      '<details><summary>内层标题</summary>',
+      '内层正文 ![图](https://cdn.test/in.png)',
+      '',
+      '</details>',
+      '</details>',
+      '',
+      '后文',
+    ].join('\n');
+    const fragment = markdownToEpubFragment(md, false);
+    expect(fragment.querySelector('details, summary')).toBeNull();
+    const callouts = [...fragment.querySelectorAll('div.callout')];
+    expect(callouts).toHaveLength(2);
+    expect(callouts[0].querySelector('p > strong')?.textContent).toBe('外层标题');
+    expect(callouts[1].querySelector('p > strong')?.textContent).toBe('内层标题');
+    expect(callouts[0].querySelector(':scope > p ~ .raw-details-body strong')?.textContent).toBe('粗体');
+    expect(fragment.querySelectorAll('[data-latex]')).toHaveLength(1);
+    expect(fragment.querySelector('img')?.getAttribute('src')).toBe('https://cdn.test/in.png');
+    expect(fragment.textContent).toContain('后文');
+  });
+
+  it('任务清单静态为勾选符号，表格不包 table-scroll', async () => {
+    const { markdownToEpubFragment } = await import('../markdown');
+    const fragment = markdownToEpubFragment('- [x] 完成\n- [ ] 待办\n\n| 甲 | 乙 |\n| --- | --- |\n| 1 | 2 |', false);
+    expect(fragment.querySelector('input')).toBeNull();
+    const list = fragment.querySelector('ul.tasks')!;
+    expect(list).not.toBeNull();
+    expect(list.querySelectorAll('li')).toHaveLength(2);
+    expect(list.textContent).toContain('☑ 完成');
+    expect(list.textContent).toContain('☐ 待办');
+    expect(fragment.querySelector('.table-scroll')).toBeNull();
+    expect(fragment.querySelector('table')).not.toBeNull();
+  });
+
+  it('EPUB 解析不污染普通渲染结果', async () => {
+    const { markdownToEpubFragment } = await import('../markdown');
+    const md = '![TOKEN](//invalid.test/x?a=b)\n\n$x^2$';
+    markdownToEpubFragment(md, false);
+    const normal = markdownToCleanHtml(md, { renderMath: true, softLineBreaks: false });
+    expect(normal).toContain('TOKEN');
+    expect(normal).toContain('class="katex"');
+  });
+});

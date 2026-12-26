@@ -38,6 +38,13 @@ import { createDiagramPngBatch, diagramPrintCss, embedDiagramSvgs, platformDiagr
 import { bridge, resolveLocalFilePath } from './bridge';
 import { migrateSkinId, type SkinId } from '../styles/skins';
 import type { LocalAssetResolver, LocalAssetSnapshot } from '../ui/imageUpload';
+import {
+  decodeBase64Bytes,
+  decodeWebpBytesToPng,
+  isWebpBytes,
+  sniffImageFormat,
+  withExportResolver,
+} from './exportImageAssets';
 
 export type PublishPlatform = 'wechat' | 'zhihu' | 'juejin';
 export type PublishThemeKey = 'blue' | 'simple' | 'tech';
@@ -698,16 +705,6 @@ export interface WordExportOptions {
   stats?: WordExportStats;
 }
 
-function decodeBase64Bytes(base64: string): Uint8Array<ArrayBuffer> {
-  return Uint8Array.from(atob(base64), c => c.charCodeAt(0));
-}
-
-function isWebpBytes(data: Uint8Array): boolean {
-  if (data.byteLength < 12) return false;
-  const view = new DataView(data.buffer, data.byteOffset, data.byteLength);
-  return view.getUint32(0) === 0x52494646 && view.getUint32(8) === 0x57454250;
-}
-
 async function wordImage(
   n: JSONContent,
   path: string | null,
@@ -749,26 +746,12 @@ async function wordImage(
     if (!data || !data.byteLength) throw new Error();
     // Word 不能直接嵌入 WebP：无论本地、data 还是远程拉到的字节，都按文件头识别并转为 PNG
     if (isWebpBytes(data)) {
-      const img = new Image();
-      img.src = URL.createObjectURL(new Blob([data], { type: 'image/webp' }));
-      try {
-        await img.decode();
-        const canvas = document.createElement('canvas');
-        canvas.width = img.naturalWidth;
-        canvas.height = img.naturalHeight;
-        const ctx2d = canvas.getContext('2d');
-        if (!ctx2d) throw new Error();
-        ctx2d.drawImage(img, 0, 0);
-        const png = await new Promise<Blob | null>(resolve => canvas.toBlob(resolve, 'image/png'));
-        if (!png) throw new Error();
-        data = new Uint8Array(await png.arrayBuffer());
-      } finally { URL.revokeObjectURL(img.src); }
+      data = await decodeWebpBytesToPng(data);
     }
     if (data.byteLength < 4) throw new Error();
-    const view = new DataView(data.buffer, data.byteOffset, data.byteLength);
-    const sig = view.getUint32(0);
-    const type = sig === 0x89504e47 ? 'png' : sig >>> 8 === 0xffd8ff ? 'jpg'
-      : sig >>> 8 === 0x474946 ? 'gif' : sig >>> 16 === 0x424d ? 'bmp' : null;
+    const format = sniffImageFormat(data);
+    const type = format === 'png' ? 'png' : format === 'jpeg' ? 'jpg'
+      : format === 'gif' ? 'gif' : format === 'bmp' ? 'bmp' : null;
     if (!type) throw new Error();
     let width: number, height: number;
     if (typeof createImageBitmap === 'function') {
@@ -777,6 +760,7 @@ async function wordImage(
       height = bitmap.height;
       bitmap.close();
     } else if (type === 'png') {
+      const view = new DataView(data.buffer, data.byteOffset, data.byteLength);
       width = view.getUint32(16);
       height = view.getUint32(20);
     } else {
@@ -921,36 +905,29 @@ export async function exportDocxBytes(
     TableExtension, RowExtension, CellExtension, HeaderExtension,
     TaskList, TaskItem.configure({ nested: true }), MathInline, MathBlock, Callout, RawHtmlBlock,
   ]) : input;
-  const images = new Map<JSONContent, ImageRun | TextRun>();
-  const diagrams = new Map<JSONContent, WordDiagram>();
-  const generateDiagram = createDiagramPngBatch('word');
   const stats: WordExportStats = options.stats ?? { reusedLocalCount: 0, missingImageCount: 0 };
   stats.reusedLocalCount = 0;
   stats.missingImageCount = 0;
   // 本地副本字节只在这一次导出内临时缓存，结束（成功或失败）立即释放，下次导出重新向后端校验
-  const resolver: LocalAssetResolver | null = options.localAssets
-    ? (options.localAssets.createResolver
-      ? options.localAssets.createResolver()
-      : { resolve: (url: string) => options.localAssets!.resolve(url), dispose: () => {} })
-    : null;
-  const imageCtx = { localAssets: options.localAssets, resolver, stats };
-  async function loadImages(node: JSONContent) {
-    if (node.type === 'codeBlock' && isMermaidLanguage(node.attrs?.language)) {
-      const diagram = await generateDiagram((node.content || []).map(c => c.text || '').join(''));
-      if (diagram) diagrams.set(node, diagram);
+  return withExportResolver(options.localAssets ?? null, async (resolver) => {
+    const images = new Map<JSONContent, ImageRun | TextRun>();
+    const diagrams = new Map<JSONContent, WordDiagram>();
+    const generateDiagram = createDiagramPngBatch('word');
+    const imageCtx = { localAssets: options.localAssets, resolver, stats };
+    async function loadImages(node: JSONContent) {
+      if (node.type === 'codeBlock' && isMermaidLanguage(node.attrs?.language)) {
+        const diagram = await generateDiagram((node.content || []).map(c => c.text || '').join(''));
+        if (diagram) diagrams.set(node, diagram);
+      }
+      if (node.type === 'image') images.set(node, await wordImage(node, path, imageCtx));
+      for (const child of node.content || []) await loadImages(child);
     }
-    if (node.type === 'image') images.set(node, await wordImage(node, path, imageCtx));
-    for (const child of node.content || []) await loadImages(child);
-  }
-  try {
     await loadImages(docJson);
     const children = wordBlocks(docJson, images, diagrams, softLineBreaks);
     const doc = new Document({ sections: [{ children }] });
     const blob = await Packer.toBlob(doc);
     return new Uint8Array(await blob.arrayBuffer());
-  } finally {
-    resolver?.dispose();
-  }
+  });
 }
 
 /** 统计正文里需要联网才能显示的外链图片张数（本地与 data 图片不计入，也不当成缺图） */

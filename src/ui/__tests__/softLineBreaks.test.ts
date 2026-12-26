@@ -79,7 +79,8 @@ it('默认开启，三个入口联动，连续切换不计入文档编辑', asyn
   box.click();
   expect(el('btn-soft-line-breaks').getAttribute('aria-checked')).toBe('true');
   el('btn-cmd').click();
-  const cmd = el('cmd-list').children[8] as HTMLElement;
+  const cmd = Array.from(el('cmd-list').querySelectorAll<HTMLElement>('.cmd-item'))
+    .find(item => item.querySelector('.cmd-item-title')?.textContent === '单回车直接换行')!;
   expect(cmd.textContent).toContain('单回车直接换行');
   expect(cmd.textContent).toContain('Typora · 软换行 · 点击关闭');
   cmd.click();

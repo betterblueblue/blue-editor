@@ -343,9 +343,10 @@ export const EMPTY_LOCAL_ASSET_SNAPSHOT: LocalAssetSnapshot = Object.freeze({
 export function countMarkdownImageSources(markdown: string): Map<string, number> {
   const counts = new Map<string, number>();
   if (!markdown || typeof document === 'undefined') return counts;
-  const host = document.createElement('div');
+  // 用惰性模板统计候选，避免仅为判断候选数就触发图片网络请求
+  const host = document.createElement('template');
   host.innerHTML = markdownToCleanHtml(markdown, { renderMath: false, softLineBreaks: false });
-  host.querySelectorAll('img[src]').forEach(img => {
+  host.content.querySelectorAll('img[src]').forEach(img => {
     const src = img.getAttribute('src') || '';
     if (!src) return;
     counts.set(src, (counts.get(src) ?? 0) + 1);

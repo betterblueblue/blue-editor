@@ -13,7 +13,7 @@ import { normalizeOutlineDock, type OutlineDock, type SidebarPane, type SidebarO
 import { closeTreeContextMenu, closeWorkspaceDir, getWorkspaceFilesFlat, hasWorkspaceDir } from './fileTree';
 import { openHelpDialog } from './helpDialog';
 import { openHistoryDialog } from './historyDialog';
-import { handleExportDocx, handleExportHtml, handleExportPdf, openPublishDialog } from './publishDialog';
+import { handleExportDocx, handleExportEpub, handleExportHtml, handleExportPdf, openPublishDialog } from './publishDialog';
 import { openSettingsDialog, setAutoSave, setReadingTime, setSoftLineBreaks } from './settingsDialog';
 import {
   activateCustomTheme,
@@ -436,6 +436,7 @@ function collectCommands(): CmdEntry[] {
     { title: '一稿多发：公众号 / 知乎 / 掘金', sub: '全内联样式一键复制', kbd: 'Ctrl+Shift+C', run: () => openPublishDialog('wechat') },
     { title: '小红书 / 朋友圈金句卡片', sub: '2x 高清分享图生成器', run: () => openPublishDialog('card') },
     { title: '导出 Word 文档 (.docx)', sub: '内置生成，无需安装 Pandoc', run: () => void handleExportDocx() },
+    { title: '导出 EPUB 电子书 (.epub)', sub: '内置生成，无需安装 Pandoc', run: () => void handleExportEpub() },
     { title: '导出单文件 HTML', sub: '本地图片内嵌为单文件', run: () => void handleExportHtml() },
     { title: '导出无页眉页脚 PDF (.pdf)', sub: '离屏静默直出，无需 WPS / Word / Pandoc', run: () => void handleExportPdf() },
     { title: '打开设置中心', sub: '皮肤、字号、自定义 CSS 与界面偏好', kbd: 'Ctrl+,', run: () => void openSettingsDialog() },

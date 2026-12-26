@@ -1018,3 +1018,54 @@ describe('Word 导出图片计数与当次本地副本复用', () => {
     expect(countExternalImages('![内嵌](data:image/png;base64,AAAA)')).toBe(0);
   });
 });
+
+describe('Word 导出解析器生命周期与旧行为回归', () => {
+  it('当次导出只创建一次本地副本解析器并只释放一次', async () => {
+    const dispose = vi.fn();
+    const resolve = vi.fn(async () => ({ matched: true, mime: 'image/png', base64: 'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=' }));
+    const createResolver = vi.fn(() => ({ resolve, dispose }));
+    const localAssets: LocalAssetSnapshot = {
+      urls: ['https://cdn.test/a.png'],
+      candidates: new Map(),
+      has: (url: string) => url === 'https://cdn.test/a.png',
+      resolve: async () => null,
+      createResolver,
+    };
+    const stats = { reusedLocalCount: 0, missingImageCount: 0 };
+    const files = unzipSync(await exportDocxBytes('![图](https://cdn.test/a.png)', null, undefined, { localAssets, stats }));
+    expect(createResolver).toHaveBeenCalledTimes(1);
+    expect(dispose).toHaveBeenCalledTimes(1);
+    expect(resolve).toHaveBeenCalledTimes(1);
+    expect(resolve).toHaveBeenCalledWith('https://cdn.test/a.png');
+    expect(stats).toEqual({ reusedLocalCount: 1, missingImageCount: 0 });
+    expect(Object.entries(files).find(([name]) => name.endsWith('.png'))?.[1]).toBeTruthy();
+  });
+
+  it('Word 缺图与远程失败路径不抛出内部信息，解析器仍释放一次', async () => {
+    const dispose = vi.fn();
+    const createResolver = vi.fn(() => ({ resolve: vi.fn(async () => ({ matched: false })), dispose }));
+    const localAssets: LocalAssetSnapshot = {
+      urls: ['https://cdn.test/fail.png'],
+      candidates: new Map(),
+      has: (url: string) => url === 'https://cdn.test/fail.png',
+      resolve: async () => null,
+      createResolver,
+    };
+    const fetch = vi.fn(async () => ({ ok: false, status: 403 }));
+    vi.stubGlobal('fetch', fetch);
+    try {
+      const stats = { reusedLocalCount: 0, missingImageCount: 0 };
+      const files = unzipSync(await exportDocxBytes('![秘密](https://cdn.test/fail.png?sig=SECRET_WORD)', null, undefined, { localAssets, stats }));
+      expect(createResolver).toHaveBeenCalledTimes(1);
+      expect(dispose).toHaveBeenCalledTimes(1);
+      expect(stats).toEqual({ reusedLocalCount: 0, missingImageCount: 1 });
+      const xml = strFromU8(files['word/document.xml']);
+      expect(xml).toContain('[图片未能嵌入]');
+      expect(xml).not.toContain('SECRET_WORD');
+      expect(xml).not.toContain('cdn.test');
+      expect(xml).not.toContain('秘密');
+    } finally {
+      vi.unstubAllGlobals();
+    }
+  });
+});

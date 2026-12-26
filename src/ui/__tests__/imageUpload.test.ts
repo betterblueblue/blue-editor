@@ -1,12 +1,14 @@
 import { readFileSync } from 'node:fs';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { createBlueEditor } from '../../editor/createEditor';
+import * as platformBridge from '../../services/bridge';
 import { bridge, type ImageUploadResult, type SavedAssetForUpload, type VerifiedLocalAsset } from '../../services/bridge';
 import { resolveStoredImageUploadPort } from '../../services/bridge';
+import * as imageUpload from '../imageUpload';
 import * as publish from '../../services/publish';
 import {
-  bindPublishDialogEvents, handleExportDocx, handleExportHtml, handleExportPdf, initPublishDialog, invalidatePublish,
-  openPublishDialog, recapturePublishSnapshot,
+  bindPublishDialogEvents, handleExportDocx, handleExportEpub, handleExportHtml, handleExportPdf, initPublishDialog, invalidatePublish,
+  openPublishDialog, recapturePublishSnapshot, refreshPublishLineBreaks,
 } from '../publishDialog';
 import { $ } from '../dom';
 import {
@@ -14,6 +16,10 @@ import {
   preloadUploadedImage, resolveImageUploadConfig, setActiveImageUploadController, validateUploadedImageUrl,
   type ImageUploadController, type ImageUploadControllerOptions, type LocalAssetSnapshot, type UploadedImageRecord,
 } from '../imageUpload';
+
+// EPUB 引擎改用可控桩，与 Word 共用同一组冻结候选与统计断言
+const epubExport = vi.fn();
+vi.mock('../../services/epub', () => ({ exportEpubBytes: (...args: unknown[]) => epubExport(...args) }));
 
 const hosts: Array<ReturnType<typeof createBlueEditor>> = [];
 const controllers: ImageUploadController[] = [];
@@ -1501,6 +1507,7 @@ describe('发布与导出弹窗的本机图床联动', () => {
   }
 
   afterEach(() => {
+    epubExport.mockReset();
     invalidatePublish();
     imageUploadRegistry.clear();
     setActiveImageUploadController(null);
@@ -1530,6 +1537,7 @@ describe('发布与导出弹窗的本机图床联动', () => {
     expect($<HTMLInputElement>('docx-local-copy-option-remote').checked).toBe(false);
     expect($<HTMLInputElement>('aimg-local-copy-option-local').checked).toBe(false);
     expect($<HTMLInputElement>('btn-export-docx').disabled).toBe(true);
+    expect($<HTMLButtonElement>('btn-export-epub').disabled).toBe(true);
     expect($('docx-local-copy-hint').classList.contains('hidden')).toBe(false);
     expect($('docx-local-copy-hint').textContent).toBe('请先选择此次导出要使用的图片方式');
 
@@ -1542,21 +1550,34 @@ describe('发布与导出弹窗的本机图床联动', () => {
       opts!.stats!.missingImageCount = 2;
       return new Uint8Array([1, 2, 3]);
     });
-    const pick = vi.spyOn(bridge, 'pickSaveFile').mockResolvedValue('A.docx');
+    const epub = epubExport.mockImplementation(async (_input: unknown, opts?: { localAssets?: LocalAssetSnapshot }) => {
+      captured.push({ markdown: String((_input as { markdown: string }).markdown), opts: { localAssets: opts?.localAssets } });
+      return {
+        bytes: new Uint8Array([4, 5]),
+        stats: { reusedLocalCount: opts?.localAssets ? 1 : 0, missingImageCount: 2, diagramFallbackCount: 0, mathFallbackCount: 0 },
+      };
+    });
+    vi.spyOn(platformBridge, 'isTauri').mockReturnValue(true);
+    const pick = vi.spyOn(bridge, 'pickSaveFile').mockImplementation(async name => name);
     const write = vi.spyOn(bridge, 'writeBinaryFile').mockResolvedValue(undefined);
 
-    // 未选择任何图片方式时直接调用导出：不弹保存框、不读取本地副本、不生成 Word
+    // 未选择任何图片方式时直接调用两种导出：不弹保存框、不读取本地副本、不生成文件
     await handleExportDocx();
+    await handleExportEpub();
     expect(docx).not.toHaveBeenCalled();
+    expect(epub).not.toHaveBeenCalled();
     expect(pick).not.toHaveBeenCalled();
     expect(toast).toHaveBeenLastCalledWith('请先选择此次导出要使用的图片方式');
 
-    // 当次明确选择「使用上传前的本地图片」后按钮可用并携带冻结候选导出
+    // 当次明确选择「使用上传前的本地图片」后两按钮可用并携带冻结候选导出
     const local = $<HTMLInputElement>('docx-local-copy-option-local');
     local.checked = true;
     local.dispatchEvent(new Event('change'));
     expect($<HTMLButtonElement>('btn-export-docx').disabled).toBe(false);
+    expect($<HTMLButtonElement>('btn-export-epub').disabled).toBe(false);
     expect($('docx-local-copy-hint').classList.contains('hidden')).toBe(true);
+    expect($('docx-export-choice-status').textContent).toBe('本次使用本地原图');
+    expect($('epub-export-choice-status').textContent).toBe('本次使用本地原图');
     await handleExportDocx();
     expect(captured).toHaveLength(1);
     expect(captured[0].markdown).toBe('# 标题\n\n![图](https://cdn.example.com/a.png)');
@@ -1564,35 +1585,35 @@ describe('发布与导出弹窗的本机图床联动', () => {
     expect(captured[0].opts.localAssets?.candidates.get('https://cdn.example.com/a.png')?.relPath).toBe('A.assets/a.png');
     expect(write).toHaveBeenCalledWith('A.docx', new Uint8Array([1, 2, 3]));
     expect(toast).toHaveBeenLastCalledWith('Word 文档已保存：复用 1 张本地副本，2 张图片未能嵌入');
+    await handleExportEpub();
+    expect(captured).toHaveLength(2);
+    expect(captured[1].markdown).toBe('# 标题\n\n![图](https://cdn.example.com/a.png)');
+    expect(captured[1].opts.localAssets?.urls).toEqual(['https://cdn.example.com/a.png']);
+    expect(write).toHaveBeenCalledWith('A.epub', new Uint8Array([4, 5]));
+    expect(toast).toHaveBeenLastCalledWith('EPUB 电子书已保存，复用了 1 张本地副本，2 张图片未能嵌入');
 
-    // 选「仅用外链」后导出不携带本地副本，也不调用任何本地读取
+    // 选「仅用外链」后两种导出均不携带本地副本，也不调用任何本地读取
     const readVerified = vi.spyOn(bridge, 'readVerifiedLocalAsset');
     const remote = $<HTMLInputElement>('docx-local-copy-option-remote');
     remote.checked = true;
     remote.dispatchEvent(new Event('change'));
+    expect($('docx-export-choice-status').textContent).toBe('本次仅用外链');
+    expect($('epub-export-choice-status').textContent).toBe('本次仅用外链');
     await handleExportDocx();
-    expect(captured).toHaveLength(2);
-    expect(captured[1].opts.localAssets).toBeUndefined();
+    expect(captured).toHaveLength(3);
+    expect(captured[2].opts.localAssets).toBeUndefined();
     expect(readVerified).not.toHaveBeenCalled();
     expect(toast).toHaveBeenLastCalledWith('Word 文档已保存，但有 2 张图片未能嵌入');
+    await handleExportEpub();
+    expect(captured).toHaveLength(4);
+    expect(captured[3].opts.localAssets).toBeUndefined();
+    expect(readVerified).not.toHaveBeenCalled();
+    expect(toast).toHaveBeenLastCalledWith('EPUB 电子书已保存，复用了 0 张本地副本，2 张图片未能嵌入');
 
-    // 选完保存路径期间即使弹窗被关闭，也只使用点击导出时冻结的决定
-    local.checked = true;
-    local.dispatchEvent(new Event('change'));
-    let resolvePick!: (value: string | null) => void;
-    pick.mockImplementationOnce(() => new Promise<string | null>(resolve => { resolvePick = resolve; }));
-    const exporting = handleExportDocx();
-    await Promise.resolve();
-    const dlg = $<HTMLDialogElement>('publish-dialog');
-    dlg.close();
-    resolvePick('A-frozen.docx');
-    await exporting;
-    expect(captured).toHaveLength(3);
-    expect(captured[2].opts.localAssets?.urls).toEqual(['https://cdn.example.com/a.png']);
     docx.mockRestore();
   });
 
-  it('H1 关闭弹窗后清除当次选择，再次打开仍保持未选择；命令面板直出 Word 遇到候选时改为打开导出页选择', async () => {
+  it('H1 关闭弹窗后清除当次选择，再次打开仍保持未选择；命令面板直出 Word / EPUB 遇到候选时改为打开导出页选择', async () => {
     resetDom();
     markdown = '# 标题\n\n![图](https://cdn.example.com/a.png)';
     imageUploadRegistry.add(record({
@@ -1607,10 +1628,13 @@ describe('发布与导出弹窗的本机图床联动', () => {
     await handleExportDocx();
     expect(docx).not.toHaveBeenCalled();
     expect(pick).not.toHaveBeenCalled();
+    expect(epubExport).not.toHaveBeenCalled();
     const dlg = $<HTMLDialogElement>('publish-dialog');
     expect(dlg.open).toBe(true);
     expect($('pub-pane-export').classList.contains('hidden')).toBe(false);
     expect($<HTMLButtonElement>('btn-export-docx').disabled).toBe(true);
+    expect($<HTMLButtonElement>('btn-export-epub').disabled).toBe(true);
+    expect(document.activeElement?.id).toBe('docx-local-copy-options');
     expect(toast).toHaveBeenLastCalledWith('请先选择此次导出要使用的图片方式');
 
     // 选择后关闭再打开：选择被清除，两个单选项重新保持未选择
@@ -1618,11 +1642,184 @@ describe('发布与导出弹窗的本机图床联动', () => {
     local.checked = true;
     local.dispatchEvent(new Event('change'));
     expect($<HTMLButtonElement>('btn-export-docx').disabled).toBe(false);
+    expect($<HTMLButtonElement>('btn-export-epub').disabled).toBe(false);
     dlg.close();
     openPublishDialog('export');
     expect($<HTMLInputElement>('docx-local-copy-option-local').checked).toBe(false);
     expect($<HTMLInputElement>('docx-local-copy-option-remote').checked).toBe(false);
     expect($<HTMLButtonElement>('btn-export-docx').disabled).toBe(true);
+    expect($<HTMLButtonElement>('btn-export-epub').disabled).toBe(true);
+
+    // 命令面板直出 EPUB 同样先打开导出页，不弹保存框
+    dlg.close();
+    await handleExportEpub();
+    expect(epubExport).not.toHaveBeenCalled();
+    expect(pick).not.toHaveBeenCalled();
+    expect(dlg.open).toBe(true);
+    expect($<HTMLButtonElement>('btn-export-epub').disabled).toBe(true);
+  });
+
+  it.each(['docx', 'epub'] as const)('%s 挂起保存后关窗换稿并重开，旧任务只用原稿和原选择，新弹窗保留仅用外链', async format => {
+    resetDom();
+    const freeze = vi.spyOn(imageUpload, 'freezeLocalAssetSnapshot');
+    const oldMarkdown = '# 标题\n\n第一行\n第二行\n\n![图](https://cdn.example.com/a.png)';
+    markdown = oldMarkdown;
+    imageUploadRegistry.add(record({
+      tabId: 'tab-1', docPath: '/A/A.md', loadGen: 7, nodeToken: 't1',
+      url: 'https://cdn.example.com/a.png', relPath: 'A.assets/a.png', sha1: 'a'.repeat(40), size: 100,
+    }));
+    vi.spyOn(platformBridge, 'isTauri').mockReturnValue(true);
+    initDialog();
+    openPublishDialog('export');
+
+    // 先选择本地并让长图独立同意 local，再点整理排版重采：三者全部清零（候选数不变也要清零）
+    $<HTMLInputElement>('docx-local-copy-option-local').click();
+    $<HTMLInputElement>('aimg-local-copy-option-local').click();
+    expect($<HTMLInputElement>('aimg-local-copy-option-local').checked).toBe(true);
+    recapturePublishSnapshot();
+    expect($<HTMLInputElement>('docx-local-copy-option-local').checked).toBe(false);
+    expect($<HTMLInputElement>('docx-local-copy-option-remote').checked).toBe(false);
+    expect($<HTMLInputElement>('aimg-local-copy-option-local').checked).toBe(false);
+    expect($<HTMLButtonElement>('btn-export-docx').disabled).toBe(true);
+    expect($<HTMLButtonElement>('btn-export-epub').disabled).toBe(true);
+    expect($('docx-export-choice-status').textContent).toBe('');
+    expect($('epub-export-choice-status').textContent).toBe('');
+
+    const snapshot = freeze.mock.results.at(-1)!.value as LocalAssetSnapshot;
+    const originalCreate = snapshot.createResolver!;
+    const create = vi.fn(() => {
+      const resolver = originalCreate();
+      vi.spyOn(resolver, 'dispose');
+      return resolver;
+    });
+    snapshot.createResolver = create;
+    const verify = vi.spyOn(bridge, 'readVerifiedLocalAsset').mockResolvedValue({ matched: true, mime: 'image/png', base64: PNG_BASE64 });
+    vi.stubGlobal('Image', class {
+      naturalWidth = 1;
+      naturalHeight = 1;
+      onload?: () => void;
+      set src(_value: string) { queueMicrotask(() => this.onload?.()); }
+    });
+    const docx = vi.spyOn(publish, 'exportDocxBytes');
+    const epub = await vi.importActual<typeof import('../../services/epub')>('../../services/epub');
+    epubExport.mockImplementation(epub.exportEpubBytes);
+    const pick = deferred<string | null>();
+    vi.spyOn(bridge, 'pickSaveFile').mockReturnValueOnce(pick.promise);
+    const write = vi.spyOn(bridge, 'writeBinaryFile').mockResolvedValue(undefined);
+    $<HTMLInputElement>('docx-local-copy-option-local').click();
+    const exporting = format === 'docx' ? handleExportDocx() : handleExportEpub();
+    refreshPublishLineBreaks(false);
+    await handleExportDocx();
+    await handleExportEpub();
+    expect(bridge.pickSaveFile).toHaveBeenCalledTimes(1);
+    expect($<HTMLButtonElement>('btn-export-docx').disabled).toBe(true);
+    expect($<HTMLButtonElement>('btn-export-epub').disabled).toBe(true);
+    const remote = $<HTMLInputElement>('docx-local-copy-option-remote');
+    remote.click();
+    $<HTMLDialogElement>('publish-dialog').close();
+    markdown = '另一篇新稿\n\n![新图](https://cdn.example.com/b.png)';
+    tab = { id: 'tab-2', title: 'B.md', path: '/B/B.md' };
+    imageUploadRegistry.clear();
+    imageUploadRegistry.add(record({
+      tabId: 'tab-2', docPath: '/B/B.md', loadGen: 7, nodeToken: 't2',
+      url: 'https://cdn.example.com/b.png', relPath: 'B.assets/b.png', sha1: 'b'.repeat(40), size: 200,
+    }));
+    openPublishDialog('export');
+    expect(remote.checked).toBe(false);
+    remote.click();
+    expect(remote.checked).toBe(true);
+    expect(create).not.toHaveBeenCalled();
+    pick.resolve(`A-frozen.${format}`);
+    await exporting;
+    if (format === 'docx') {
+      expect(docx).toHaveBeenCalledTimes(1);
+      expect(docx).toHaveBeenCalledWith(oldMarkdown, '/A/A.md', true, expect.objectContaining({ localAssets: snapshot }));
+      expect(epubExport).not.toHaveBeenCalled();
+      expect(toast).toHaveBeenLastCalledWith('Word 文档已保存：复用了 1 张本地副本');
+    } else {
+      expect(epubExport).toHaveBeenCalledTimes(1);
+      expect(epubExport).toHaveBeenCalledWith({
+        title: 'A.md', markdown: oldMarkdown, filePath: '/A/A.md', softLineBreaks: true,
+      }, { localAssets: snapshot });
+      expect(docx).not.toHaveBeenCalled();
+      expect(toast).toHaveBeenLastCalledWith('EPUB 电子书已保存，复用了 1 张本地副本，0 张图片未能嵌入');
+    }
+    expect(write).toHaveBeenCalledTimes(1);
+    expect(write.mock.calls[0][0]).toBe(`A-frozen.${format}`);
+    expect(snapshot.urls).toEqual(['https://cdn.example.com/a.png']);
+    expect(create).toHaveBeenCalledTimes(1);
+    expect(verify).toHaveBeenCalledTimes(1);
+    expect(verify).toHaveBeenCalledWith(expect.objectContaining({
+      docPath: '/A/A.md', relPath: 'A.assets/a.png', expectedSha1: 'a'.repeat(40), expectedSize: 100,
+    }));
+    expect(create.mock.results[0].value.dispose).toHaveBeenCalledTimes(1);
+    expect($<HTMLDialogElement>('publish-dialog').open).toBe(true);
+    expect($<HTMLInputElement>('docx-local-copy-option-local').checked).toBe(false);
+    expect(remote.checked).toBe(true);
+    expect($('docx-export-choice-status').textContent).toBe('本次仅用外链');
+    expect($('epub-export-choice-status').textContent).toBe('本次仅用外链');
+    expect($<HTMLButtonElement>('btn-export-docx').disabled).toBe(false);
+    expect($<HTMLButtonElement>('btn-export-epub').disabled).toBe(false);
+  });
+
+  it.each([handleExportDocx, handleExportEpub])('直达 %s 时只准备一次正文，源码金句取自冻结稿', async run => {
+    resetDom();
+    markdown = '**这段正文应该来自冻结的稿件**\n\n![图](https://cdn.example.com/a.png)';
+    imageUploadRegistry.add(record({ docPath: tab.path, loadGen: 7 }));
+    const prepare = vi.fn(() => true);
+    const getEditorText = vi.fn(() => '实时正文');
+    initDialog({ prepare, getMarkdown: () => { prepare(); return markdown; }, getEditorText });
+    await run();
+    expect(prepare).toHaveBeenCalledTimes(1);
+    expect(getEditorText).not.toHaveBeenCalled();
+    expect($<HTMLTextAreaElement>('card-text').value).toBe('这段正文应该来自冻结的稿件');
+    recapturePublishSnapshot();
+    expect(prepare).toHaveBeenCalledTimes(2);
+  });
+
+  it('命令打开图片选择页时在惰性文档里冻结完整富文本，供 PDF 读取', async () => {
+    resetDom();
+    markdown = '![图](https://cdn.example.com/a.png)';
+    imageUploadRegistry.add(record({ docPath: tab.path, loadGen: 7 }));
+    const dom = document.createElement('div');
+    dom.innerHTML = '<pre><code>旧稿</code></pre><img src="https://cdn.example.com/broken.png?sig=FAKE">';
+    const html = dom.innerHTML;
+    initDialog({ isSourceMode: () => false, getEditorDom: () => dom });
+    const build = vi.spyOn(publish, 'buildPrintHtml').mockRejectedValue(new Error('仅读取打印入参'));
+    await handleExportEpub();
+    dom.textContent = '新稿';
+    await handleExportPdf();
+    const frozen = build.mock.calls[0][3]!;
+    expect(frozen.ownerDocument).not.toBe(document);
+    expect(frozen.ownerDocument).toBe(document.createElement('template').content.ownerDocument);
+    expect(frozen.innerHTML).toBe(html);
+  });
+
+  it('无候选命令面板直出 EPUB 直接用冻结快照，打开导出页不提前请求图片', async () => {
+    resetDom();
+    markdown = '# 标题\n\n正文';
+    vi.spyOn(platformBridge, 'isTauri').mockReturnValue(true);
+    const readImage = vi.spyOn(bridge, 'readImageBase64');
+    initDialog();
+    epubExport.mockResolvedValue({
+      bytes: new Uint8Array([1]),
+      stats: { reusedLocalCount: 0, missingImageCount: 0, diagramFallbackCount: 0, mathFallbackCount: 0 },
+    });
+    vi.spyOn(bridge, 'pickSaveFile').mockResolvedValue('A.epub');
+    vi.spyOn(bridge, 'writeBinaryFile').mockResolvedValue(undefined);
+    await handleExportEpub();
+    expect(epubExport).toHaveBeenCalledTimes(1);
+    expect($<HTMLDialogElement>('publish-dialog').open).toBe(false);
+    expect(readImage).not.toHaveBeenCalled();
+    expect(toast).toHaveBeenLastCalledWith('EPUB 电子书已保存，复用了 0 张本地副本，0 张图片未能嵌入');
+
+    // 直达导出页也不提前触发平台预览的图片请求
+    openPublishDialog('export');
+    expect($('pub-pane-export').classList.contains('hidden')).toBe(false);
+    expect(readImage).not.toHaveBeenCalled();
+    expect($('docx-local-copy-choice').classList.contains('hidden')).toBe(true);
+    expect($<HTMLButtonElement>('btn-export-docx').disabled).toBe(false);
+    expect($<HTMLButtonElement>('btn-export-epub').disabled).toBe(false);
   });
 
   it('没有可用本地副本时不显示选择块，Word 仍报告缺图张数', async () => {

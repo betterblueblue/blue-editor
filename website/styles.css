@@ -65,7 +65,20 @@ small { font-size: var(--small); color: var(--ui-text2) }
 }
 .mast { margin: auto; width: min(92%,1240px); height: 80px; justify-content: space-between; gap: 28px }
 .brand { color: var(--ui-heading); font-size: 23px; font-weight: 700; letter-spacing: -.035em }
-nav { gap: clamp(18px,3.1vw,48px); font-size: 15px; font-weight: 500 }
+nav { flex-wrap: wrap; gap: 6px clamp(12px,2vw,32px); font-size: 15px; font-weight: 500 }
+#try-note:not([hidden]), #try-skins:not([hidden]) { display: flex; flex-wrap: wrap; align-items: center; gap: 8px 16px; padding: 12px 20px; border-bottom: var(--line) }
+#try-note span { flex: 1 1 15em }
+#try-note a, #try-note button { color: var(--ui-accent); text-decoration: underline; text-underline-offset: 4px }
+#try-note [hidden] { display: none }
+#try-skins button { min-height: 44px; flex: 1 0 4em; background: var(--page); color: var(--dye); border: 3px solid var(--panel) }
+#try-skins [aria-pressed=true] { outline: 2px solid var(--ui-accent) }
+@media (max-width: 900px) {
+  .mast nav { display: grid; grid-template-columns: repeat(4,1fr); gap: 0; text-align: center }
+  .mast nav a, #try-note a { line-height: 44px }
+  #try-note button { min-height: 44px }
+  #try[data-mode=split] #divider { width: 28px; flex-shrink: 0 }
+  #try[data-mode=split] .manuscript { flex-basis: calc(var(--split,50%) - 14px) }
+}
 nav a { white-space: nowrap }
 #palette { gap: 3px }
 #palette button { width: 26px; height: 34px; padding: 0; position: relative }

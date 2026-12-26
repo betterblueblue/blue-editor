@@ -65,6 +65,7 @@ $('#duration').addEventListener('click', event => {
   stats();
 });
 function resetUndo() {
+  selectionText = '';
   undoText = null;
   $('#typeset span').textContent = '一键排版';
 }
@@ -226,6 +227,7 @@ function render(target, wechat = false) {
     fragment.append(blank);
   }
   target.replaceChildren(fragment);
+  if (target === article) syncScroll(source);
   if (!wechat) {
     stats();
     if (mode === 'daily') updateOutline(headings);
@@ -281,6 +283,7 @@ $('#typeset').addEventListener('click', () => {
     $('#typeset span').textContent = '撤回排版';
     notify('已整理标点和空格');
   }
+  selectionText = '';
   render(article);
   if (mode === 'wechat') render($('#preview'), true);
 });
@@ -289,7 +292,30 @@ source.addEventListener('input', () => {
   render(article);
 });
 
+let scrollFrame, expected;
+function syncScroll(from) {
+  if (mode !== 'split') return;
+  cancelAnimationFrame(scrollFrame);
+  scrollFrame = requestAnimationFrame(() => {
+    const to = from === article ? source : article;
+    const range = from.scrollHeight - from.clientHeight;
+    const other = to.scrollHeight - to.clientHeight;
+    if (range <= 0 || other <= 0) return;
+    const top = Math.max(0, Math.min(1, from.scrollTop / range)) * other;
+    expected = { to, top };
+    to.scrollTop = top;
+  });
+}
+for (const pane of [article, source]) pane.addEventListener('scroll', () => {
+  if (expected?.to === pane && Math.abs(expected.top - pane.scrollTop) <= 1) {
+    expected = null;
+    return;
+  }
+  syncScroll(pane);
+});
+window.addEventListener('resize', () => syncScroll(source));
 function resizeSplit(value) {
+  syncScroll(source);
   const ratio = Math.round(Math.max(28, Math.min(72, value)));
   bench.style.setProperty('--split', `${ratio}%`);
   divider.setAttribute('aria-valuenow', ratio);
@@ -310,6 +336,24 @@ divider.addEventListener('keydown', event => {
   if (next !== undefined) { event.preventDefault(); resizeSplit(next); }
 });
 
+let selectionText = '', cardText = '';
+const cardButton = $('.modes [data-mode=card]');
+function rememberSelection() {
+  if (mode === 'card') return;
+  const selection = window.getSelection();
+  if (mode === 'split' && document.activeElement === source) {
+    selectionText = source.value.slice(source.selectionStart, source.selectionEnd).trim();
+  } else if (selection && !selection.isCollapsed) {
+    selectionText = article.contains(selection.anchorNode) && article.contains(selection.focusNode)
+      ? selection.toString().trim() : '';
+  } else if (article.contains(document.activeElement)) selectionText = '';
+}
+document.addEventListener('selectionchange', rememberSelection);
+source.addEventListener('select', rememberSelection);
+cardButton.addEventListener('pointerdown', rememberSelection);
+document.addEventListener('pointerdown', event => {
+  if (!cardButton.contains(event.target)) selectionText = '';
+});
 const canvas = $('canvas');
 function drawCard() {
   const style = getComputedStyle(root);
@@ -324,12 +368,19 @@ function drawCard() {
   ctx.fillText('“', 32, 77);
   ctx.font = `600 21px ${style.getPropertyValue('--font-editor')}`;
   ctx.fillStyle = color('heading');
-  const excerpt = article.querySelector('blockquote')?.textContent || article.querySelector('p')?.textContent || article.textContent;
+  const excerpt = cardText || article.querySelector('blockquote')?.textContent || article.querySelector('p')?.textContent || article.textContent;
+  let visible = '', truncated = false;
   let line = '';
   let y = 110;
   for (const char of excerpt) {
     if (ctx.measureText(line + char).width > 288) {
-      if (y >= 215) { line = line.slice(0, -1) + '…'; break; }
+      if (y >= 215) {
+        while (line && ctx.measureText(line + '…').width > 288) line = [...line].slice(0, -1).join('');
+        line += '…';
+        truncated = true;
+        break;
+      }
+      visible += line;
       ctx.fillText(line, 36, y);
       line = '';
       y += 35;
@@ -341,7 +392,8 @@ function drawCard() {
   ctx.fillRect(36, 241, 34, 2);
   ctx.font = `14px ${style.getPropertyValue('--font-ui')}`;
   ctx.fillText(article.querySelector('h2')?.textContent || 'Blue Editor', 36, 272, 285);
-  canvas.setAttribute('aria-label', `金句卡片：${excerpt.slice(0, 70)}`);
+  canvas.setAttribute('aria-label', `金句卡片：${visible + line}`);
+  if (truncated) showNote('quote', '句子较长，图片只保留前四行。');
 }
 document.addEventListener('skinchange', () => { if (mode === 'card') drawCard(); });
 $('#save').addEventListener('click', () => {
@@ -355,14 +407,28 @@ $('#save').addEventListener('click', () => {
   }, 'image/png');
 });
 function changeMode(next) {
+  cancelAnimationFrame(scrollFrame);
+  expected = null;
+  hideNote();
+  if (next === 'card' && mode !== 'card') {
+    rememberSelection();
+    cardText = selectionText.replace(/\s+/g, ' ');
+  } else if (next !== 'card') cardText = '';
+  selectionText = '';
   mode = next;
   bench.dataset.mode = mode;
-  $('#hint').textContent = hints[mode];
+  $('#hint').textContent = mode === 'card' && cardText ? '已取你选中的句子' : hints[mode];
   for (const button of $$('.modes button')) button.setAttribute('aria-pressed', button.dataset.mode === mode);
   article.onscroll = null;
   render(article);
-  if (mode === 'wechat') render($('#preview'), true);
-  if (mode === 'card') drawCard();
+  if (mode === 'wechat') {
+    render($('#preview'), true);
+    showNote('wechat', '外链会放到文末。复制到知乎和掘金请用桌面版。');
+  }
+  if (mode === 'card') {
+    showNote('quote', cardText ? '已用选中的文字制卡。' : '已摘取文中的引句或首段。');
+    drawCard();
+  }
 }
 for (const button of $$('.modes button')) button.addEventListener('click', () => changeMode(button.dataset.mode));
 bench.addEventListener('keydown', event => {
@@ -372,5 +438,49 @@ bench.addEventListener('keydown', event => {
     changeMode(mode === 'immersive' ? 'daily' : 'immersive');
   }
 });
+const note = $('#try-note');
+function hideNote() {
+  note.hidden = true;
+  $('#try-skins').hidden = true;
+}
+function showNote(scene, message) {
+  note.hidden = false;
+  $('#try-note span').textContent = message;
+  $('#try-note a').href = `./guide/#task-${scene}`;
+  $('#example').hidden = scene !== 'quote' || mode === 'card';
+  $('#footnotes').hidden = scene !== 'wechat' || !$('#preview ol');
+  $('#try-skins').hidden = scene !== 'themes';
+}
+$('#example').addEventListener('click', () => {
+  window.getSelection()?.removeAllRanges();
+  selectionText = '';
+  changeMode('card');
+});
+$('#footnotes').addEventListener('click', () => {
+  $('#preview').scrollTop = $('#preview').scrollHeight;
+});
+const scenarios = {
+  'cn-fix': ['daily', '点「一键排版」，看看手记里的数字和标点。再点一次可撤回。', '#typeset', 'h3'],
+  split: ['split', '在右侧改源码，左侧同步预览。拖中线调宽，双击恢复等宽。', '#divider'],
+  themes: ['daily', '选一种皮肤，看看纸张和字色怎么变。', '#try-skins button'],
+  wechat: ['wechat', '外链会放到文末。复制到知乎和掘金请用桌面版。', '#footnotes'],
+  quote: ['daily', '选中一句话，点「金句」。也可以直接试试文中的引句。', '#example', 'blockquote'],
+};
+function applyTryHash() {
+  const scene = /^#try=(cn-fix|split|themes|wechat|quote)$/.exec(location.hash)?.[1];
+  if (!scene) return hideNote();
+  const [next, message, control, anchor] = scenarios[scene];
+  changeMode(next);
+  showNote(scene, message);
+  requestAnimationFrame(() => {
+    if (location.hash !== `#try=${scene}` || note.hidden) return;
+    const target = anchor && article.querySelector(anchor);
+    if (target) article.scrollTop = target.offsetTop - 24;
+    bench.scrollIntoView();
+    $(control).focus({ preventScroll: true });
+  });
+}
 toggleOutline(!mobile.matches);
 changeMode('daily');
+applyTryHash();
+window.addEventListener('hashchange', applyTryHash);

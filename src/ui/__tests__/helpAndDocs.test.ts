@@ -1,6 +1,7 @@
 import { readFileSync } from 'node:fs';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import { initHelpDialog, openHelpDialog, type HelpDialogDeps } from '../helpDialog';
+import { bindHelpDialogEvents, initHelpDialog, openHelpDialog, type HelpDialogDeps } from '../helpDialog';
+import { HELP_GROUPS } from '../helpCatalog';
 
 const page = new DOMParser().parseFromString(readFileSync('index.html', 'utf8'), 'text/html');
 
@@ -25,6 +26,37 @@ afterEach(() => {
 });
 
 describe('F1 帮助卡片快捷键与范围说明', () => {
+  it('四组共 32 卡、23 个入口，搜 EPUB 后先关闭帮助再打开一次文档导出', () => {
+    const dialog = document.querySelector<HTMLDialogElement>('#help-dialog')!;
+    const openPublishDialog = vi.fn(() => expect(dialog.open).toBe(false));
+    initHelpDialog({ openPublishDialog } as unknown as HelpDialogDeps);
+    bindHelpDialogEvents();
+    openHelpDialog();
+    expect(Object.values(HELP_GROUPS).map(group => group.length)).toEqual([9, 8, 6, 9]);
+    expect(dialog.querySelectorAll('.help-card')).toHaveLength(32);
+    expect(dialog.querySelectorAll('.help-try')).toHaveLength(23);
+    const filter = dialog.querySelector<HTMLInputElement>('#help-filter')!;
+    filter.value = 'EPUB';
+    filter.dispatchEvent(new Event('input'));
+    expect(dialog.querySelectorAll('.help-card')).toHaveLength(1);
+    dialog.querySelector<HTMLButtonElement>('#help-pane-publish .help-try')!.click();
+    expect(openPublishDialog).toHaveBeenCalledExactlyOnceWith('export');
+  });
+
+  it.each([
+    ['Ctrl+F', '页内查找替换'], ['Ctrl+N', '多标签页'], ['Ctrl+\\', '左右分屏对照'],
+    ['Ctrl+Shift+F', '搜索整个文件夹'], ['Ctrl+K', '万能命令面板'],
+    ['⌘+F', '页内查找替换'], ['⌘+Option+0', '标题级别修改'],
+  ])('按 %s 搜到 %s，卡片保留双平台写法', (word, name) => {
+    bindHelpDialogEvents();
+    openHelpDialog();
+    const input = document.querySelector<HTMLInputElement>('#help-filter')!;
+    input.value = word;
+    input.dispatchEvent(new Event('input'));
+    const card = [...document.querySelectorAll('.help-card')].find(el => el.querySelector('.help-card-name')?.textContent === name);
+    expect(card?.querySelector('kbd')?.textContent).toContain('Ctrl/⌘+');
+  });
+
   it('写作与编辑页补齐引用块、列表、正文段落与删除线/另存为说明', () => {
     openHelpDialog();
     const text = document.getElementById('help-pane-write')?.textContent || '';

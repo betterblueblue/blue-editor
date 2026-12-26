@@ -43,7 +43,7 @@
   </svg>
   <header class="mast">
     <a class="brand" href="#top"><img src="./assets/app-icon.svg" alt="" width="39" height="39">Blue Editor</a>
-    <nav aria-label="主导航"><a href="#try">在线试写</a><a href="#features">主要功能</a><a href="#speed">性能对比</a><a href="#philosophy">设计理念</a><a href="#roadmap">后续计划</a><a href="#download">下载安装</a></nav>
+    <nav aria-label="主导航"><a href="#try">在线试写</a><a href="./guide/">使用手册</a><a href="#features">主要功能</a><a href="#speed">性能对比</a><a href="#philosophy">设计理念</a><a href="#roadmap">后续计划</a><a href="#download">下载安装</a></nav>
     <div class="tools">
       <div id="palette" role="group" aria-label="切换皮肤"></div>
       <a class="repo" aria-label="GitHub 仓库" href="https://github.com/betterblueblue/blue-editor"><svg><use href="#github"/></svg><span>GitHub</span></a>
@@ -61,6 +61,8 @@
       <div class="facts"><span><b data-size="windows">3.35 MiB</b> 安装包</span><span>纯本地免登录</span><span>Windows &amp; macOS</span><span>MIT 开源</span></div>
     </section>
     <section id="try" class="workbench" data-mode="daily" aria-label="在线试写">
+      <div id="try-note" hidden><span role="status"></span><button id="example" hidden>用这句试试</button><button id="footnotes" hidden>看文末脚注</button><a href="./guide/">返回使用手册</a></div>
+      <div id="try-skins" role="group" aria-label="试写皮肤" hidden></div>
       <div class="toolbar">
         <button id="toggle-outline" aria-expanded="true" aria-controls="outline-links" title="切换文章大纲"><svg><use href="#split"/></svg><span>山中来信.md</span></button>
         <div class="modes" role="group" aria-label="试写模式">
@@ -170,16 +172,16 @@
           <h3>使用手册与常见问题</h3>
           <p>跟着手册写完第一篇文章，也可以查找导出、备份和字体设置的方法。</p>
           <div class="guide-links">
-            <a href="https://github.com/betterblueblue/blue-editor/blob/main/docs/USER_GUIDE.md#1-第一次打开写完并保存一篇文章">快速上手</a>
-            <a href="https://github.com/betterblueblue/blue-editor/blob/main/docs/USER_GUIDE.md#5-把文章发出去或者导出成文件">发布与导出</a>
-            <a href="https://github.com/betterblueblue/blue-editor/blob/main/docs/USER_GUIDE.md#8-常见问题">常见问题</a>
+            <a href="./guide/#1-第一次打开写完并保存一篇文章">快速上手</a>
+            <a href="./guide/#5-把文章发出去或者导出成文件">发布与导出</a>
+            <a href="./guide/#8-常见问题">常见问题</a>
           </div>
         </div>
-        <a class="primary" href="https://github.com/betterblueblue/blue-editor/blob/main/docs/USER_GUIDE.md">打开完整手册 ↗</a>
+        <a class="primary" href="./guide/">打开完整手册 ↗</a>
       </article>
     </section>
   </main>
-  <footer><span>Blue Editor　© betterblue</span><a href="https://github.com/betterblueblue/blue-editor/releases">更新日志 ↗</a><a href="https://github.com/betterblueblue/blue-editor/blob/main/docs/USER_GUIDE.md">使用手册与 FAQ ↗</a><a href="https://github.com/betterblueblue/blue-editor/blob/main/ROADMAP.md">后续计划 ↗</a><a href="#top">回到顶部 ↑</a></footer>
+  <footer><span>Blue Editor　© betterblue</span><a href="https://github.com/betterblueblue/blue-editor/releases">更新日志 ↗</a><a href="./guide/">使用手册与 FAQ ↗</a><a href="https://github.com/betterblueblue/blue-editor/blob/main/ROADMAP.md">后续计划 ↗</a><a href="#top">回到顶部 ↑</a></footer>
   <div id="notice" role="status"></div>
   <dialog><form method="dialog"><button>关闭</button></form><label>请手动复制安装命令<textarea readonly rows="5"></textarea></label></dialog>
 </body>

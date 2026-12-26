@@ -1,0 +1,253 @@
+import { createHash } from 'node:crypto';
+import { existsSync, readFileSync, writeFileSync } from 'node:fs';
+import { fileURLToPath } from 'node:url';
+import { resolve } from 'node:path';
+import MarkdownIt from 'markdown-it';
+import { JSDOM } from 'jsdom';
+import { HELP_GROUPS, SHORTCUTS, formatShortcut } from '../src/ui/helpCatalog.ts';
+
+const root = fileURLToPath(new URL('../', import.meta.url));
+const csp = "default-src 'self'; connect-src 'none'; object-src 'none'; base-uri 'none'; form-action 'none'; require-trusted-types-for 'script'";
+const md = new MarkdownIt({ html: false, linkify: false, typographer: false });
+const esc = md.utils.escapeHtml;
+const requireValid = (ok, message) => { if (!ok) throw new Error(message); };
+const groups = { write: '写作与编辑', focus: '专注与排版', publish: '发布与导出', efficiency: '效率工具' };
+const tools = [['online', '在线试一下'], ['desktop', '在电脑上怎么用'], ['shortcuts', '快捷键速查']];
+const tasks = [
+  ['cnFix', 'cn-fix', '整理中文排版', '点一次排版，看看数字两侧的空格和中文标点。', 3],
+  ['split', 'split', '左右对照', '在右边改 Markdown，左边立刻看到排版。', 2],
+  ['themes', 'themes', '换套皮肤', '选一种配色，看看《山中来信》的纸张和字色。', 6],
+  ['wechat', 'wechat', '看公众号预览', '看看正文里的外链怎样变成文末脚注。', 5],
+  ['quote', 'quote', '选一句做金句卡', '选中一句话，把它保存成 2× PNG 图片。', 5],
+  ['epub', 'epub', '导出 EPUB 3', '桌面版导出 · 发布 / 导出 → 文档导出 → 导出 EPUB。', 5],
+];
+const figures = [
+  ['picgo', '本机图床自动上传', '先启动 PicGo 或 PicList，在设置 → 写作与文件 → 图片保存中测试连接。连接成功只表示本机服务有响应。', 'faq-17'],
+  ['refresh', '文件变动后自动刷新', '目录新增文件会自动显示。外部修改文稿时，已保存的文稿会自动刷新，有未保存的修改则暂停自动保存，先比较两份稿件。', 'faq-16'],
+  ['history', '找回旧稿', '在底栏打开时光机，选一个快照。对照「− 旧稿」与「＋ 当前稿」，确认后恢复。', 7],
+  ['pdf', '保存 A4 PDF', 'Windows 导出不带页眉页脚。macOS 在系统打印面板取消页眉页脚，再选 PDF → 存储为 PDF。', 'faq-10'],
+  ['long-image', '保存整篇长图', '选桌面版或手机版宽度，预览后保存 PNG。整篇长图过高时会降低倍数，金句卡固定为 2×。', 'faq-8'],
+];
+
+export function verifySample(sample, bytes) {
+  const report = sample.epubcheck;
+  requireValid(sample.filename === `mountain-letter-v${sample.version}.epub` && /^\d+\.\d+\.\d+$/.test(sample.version)
+    && sample.method && sample.review && report?.version === '5.2.1' && ['fatal','error','warning'].every(k => report[k] === 0), '样书验收记录不完整');
+  requireValid(bytes.length === sample.bytes && createHash('sha256').update(bytes).digest('hex') === sample.sha256, '样书字节数或 SHA-256 不符');
+}
+
+function fragment(href) {
+  const decoded = decodeURIComponent(href);
+  requireValid(!/[\\\x00-\x20]/.test(decoded), `无效链接 ${href}`);
+  if (href.startsWith('#')) return decoded.slice(1);
+  requireValid(/^https:\/\/[^/]/i.test(href) && new URL(href).protocol === 'https:', `禁止链接 ${href}`);
+}
+
+// 只处理手册用到的 Markdown 结构。每块保留源行，便于指出损坏的目录或问答。
+export function parseGuide(source) {
+  const tokens = md.parse(source.replace(/\r\n?/g, '\n'), {});
+  const blocks = [], headings = [], refs = [];
+  let block;
+  for (const token of tokens) {
+    if (token.level === 0 && token.map) {
+      block = { line: token.map[0] + 1, tokens: [], refs: [], type: token.type, tag: token.tag };
+      blocks.push(block);
+    }
+    const check = (ok, why) => requireValid(ok, `手册第 ${block.line} 行：${why}`);
+    check(/^(inline|fence|(?:heading|paragraph|bullet_list|ordered_list|list_item)_(open|close))$/.test(token.type), token.type);
+    block.tokens.push(token);
+    if (token.type !== 'inline') continue;
+    const children = token.children.filter(t => t.type !== 'text' || t.content);
+    const text = children.map(t => t.content).join('');
+    block.text = text;
+    for (const [i, t] of children.entries()) {
+      check(/^(text|softbreak|code_inline|strong_open|strong_close|link_open|link_close)$/.test(t.type), t.type);
+      if (t.type !== 'link_open') continue;
+      let id;
+      try { id = fragment(t.attrGet('href')); } catch (error) { check(false, error.message); }
+      if (id !== undefined) {
+        refs.push([id, block.line]);
+        block.refs.push(id);
+        const q = children[i + 1]?.content.match(/^(?:第 8 章)?第 (\d+) 问$/);
+        t.attrSet('href', '#' + (q ? `faq-${q[1]}` : id));
+      }
+    }
+    if (block.type === 'heading_open') {
+      check(/^h[123]$/.test(block.tag), '不支持的标题');
+      block.id = text.toLowerCase().replace(/[^\p{L}\p{N}\s-]/gu, '').trim().replace(/\s+/g, '-');
+      check(block.id && !headings.some(h => h.id === block.id), '标题重复或为空');
+      headings.push(block);
+    }
+    if (block.type === 'paragraph_open' && children[0]?.type === 'strong_open' && children.at(-1)?.type === 'strong_close') {
+      block.number = text.match(/^(\d+)\.\s+/)?.[1];
+    }
+  }
+  const [title, toc, ...sections] = headings;
+  const list = blocks[blocks.indexOf(toc) + 1];
+  requireValid(title?.tag === 'h1' && toc?.text === '目录' && list?.refs.length === 13 && sections.length === 13, '手册目录应有 13 项');
+  sections.forEach(({ id, tag, line }, i) => requireValid(id === list.refs[i] && (i < 8 ? tag === 'h2' && id.startsWith(`${i+1}-`) : tag === 'h3'), `手册第 ${line} 行：标题与目录不符`));
+  for (const [id, line] of refs) requireValid(list.refs.includes(id), `手册第 ${line} 行：链接不存在 #${id}`);
+  let html = '', faq = false, group = false, count = 0, answers = 0, active = false, inGroup = 0, part = 0;
+  function closeQuestion(line) {
+    if (!active) return;
+    requireValid(answers, `第 ${line} 行前的问题缺少答案`);
+    html += '</details>\n';
+    active = false;
+  }
+  for (const item of blocks.slice(2)) {
+    if (item === toc || item === list) continue;
+    const { id, tag, text, line, number } = item;
+    if (id) {
+      closeQuestion(line);
+      if (group) requireValid(inGroup, `手册第 ${line} 行前的分组为空`);
+      faq ||= item === sections[7];
+      group = tag === 'h3';
+      inGroup = 0;
+      html += `<${tag} id="${id}" data-search tabindex="-1">${esc(text)}</${tag}>\n`;
+      continue;
+    }
+    if (faq) {
+      requireValid(group, `手册第 ${line} 行缺少问答分组`);
+      if (number) {
+        closeQuestion(line);
+        requireValid(Number(number) === ++count, `手册第 ${line} 行问题编号不连续`);
+        active = true;
+        answers = 0;
+        inGroup++;
+        html += `<details data-search id="faq-${count}"><summary>${md.renderer.renderInline(item.tokens[1].children, md.options, {})}</summary>\n`;
+        continue;
+      }
+      requireValid(active && !(tag === 'p' && /^\d+[.、]/.test(text)), `手册第 ${line} 行问题格式错误`);
+      answers++;
+    }
+    if (item.type === 'fence') {
+      html += `<pre tabindex="0" aria-label="代码示例"${faq ? '' : ` id="part-${++part}" data-search`}><code>${esc(item.tokens[0].content)}</code></pre>\n`;
+    } else {
+      if (!faq) for (const token of item.tokens) {
+        if (token.type === 'list_item_open' || (token.type === 'paragraph_open' && !token.level)) {
+          token.attrSet('data-search', '');
+          token.attrSet('id', `part-${++part}`);
+        }
+      }
+      html += md.renderer.render(item.tokens, md.options, {});
+    }
+  }
+  closeQuestion('末尾');
+  requireValid(inGroup && count >= 18, '手册问答缺失');
+  return { html, sections, refs, count };
+}
+
+// 读取 WebP 的画布尺寸，替换图解时同步输出真实宽高。
+export function imageSize(data, file) {
+  requireValid(data.length <= 81920 && data.toString('ascii',0,4) === 'RIFF' && data.toString('ascii',8,12) === 'WEBP', `图解超限或格式错误 ${file}`);
+  const format = data.toString('ascii',12,16);
+  let width, height;
+  if (format === 'VP8X') {
+    requireValid(!(data[20] & 0x0e), `请清除图解元数据或动画 ${file}`);
+    width = data.readUIntLE(24,3)+1;
+    height = data.readUIntLE(27,3)+1;
+  } else if (format === 'VP8L' && data[20] === 0x2f) {
+    const size = data.readUInt32LE(21);
+    width = (size & 0x3fff)+1;
+    height = ((size >>> 14) & 0x3fff)+1;
+  } else if (format === 'VP8 ') {
+    width = data.readUInt16LE(26) & 0x3fff;
+    height = data.readUInt16LE(28) & 0x3fff;
+  }
+  requireValid(width >= 720 && width <= 960 && height > 0, `图解尺寸错误 ${file}`);
+  return { width, height };
+}
+
+function renderTools(sections, sample, sizes) {
+  const cards = Object.values(HELP_GROUPS).flat();
+  const chapter = n => sections[n - 1].id;
+  const online = tasks.map(([id, scene, title, desc, n]) => {
+    const card = cards.find(c => c.id === id);
+    const action = scene === 'epub'
+      ? `<small>由 Blue Editor v${sample.version} 桌面版导出功能生成</small><a download href="./assets/${sample.filename}">下载示例电子书</a>`
+      : `<a href="../#try=${scene}">试一试</a>`;
+    return `<article data-search data-search-alias="${esc(card.name)}" id="task-${scene}"><h3>${title}</h3><p>${desc}</p><div>${action} <a href="#${chapter(n)}">看步骤</a></div></article>`;
+  });
+  const desktop = figures.map(([id, title, desc, target]) => `<article data-search id="demo-${id}"><h3>${title}</h3>
+<img src="./assets/${id}.webp" width="${sizes[id].width}" height="${sizes[id].height}" loading="lazy" decoding="async" alt="${title}操作示意"><p>${desc}</p>
+<a href="#${typeof target === 'number' ? chapter(target) : target}">看步骤</a>${id === 'refresh' ? ` <a href="#${chapter(2)}">查看文件目录</a>` : ''}</article>`);
+  const rows = Object.entries(SHORTCUTS).map(([id, key]) => {
+    const cell = platform => `<td data-platform="${platform}">${formatShortcut(id, platform).split(' / ').map(value => `<kbd>${esc(value)}</kbd>`).join(' / ')}</td>`;
+    return `<tr id="key-${id}" data-search data-group="${key.group}"><th scope="row">${esc(key.label)} <small>${esc(key.scope)}</small></th>${cell('windows')}${cell('mac')}</tr>`;
+  });
+  return `<h2 id="online" tabindex="-1">在线试一下</h2><div class="grid">${online.join('\n')}</div>
+<h2 id="desktop" tabindex="-1">在电脑上怎么用</h2><a href="../#download">下载安装 Blue Editor</a><div class="grid">${desktop.join('\n')}</div>
+<h2 id="shortcuts" tabindex="-1">快捷键速查</h2>
+<div id="filters" hidden><fieldset><legend>系统</legend><label><input name="platform" type="radio" value="windows">Windows</label> <label><input name="platform" type="radio" value="mac">macOS</label></fieldset>
+<label>分类 <select id="category"><option value="">全部</option>${Object.entries(groups).map(([k,v]) => `<option value="${k}">${v}</option>`).join('')}</select></label></div>
+<div class="scroll" tabindex="0" role="region" aria-label="快捷键表格"><table><caption>按操作查快捷键</caption><thead><tr><th scope="col">操作与生效位置</th><th scope="col" data-platform="windows">Windows</th><th scope="col" data-platform="mac">macOS</th></tr></thead><tbody>${rows.join('\n')}</tbody></table></div>`;
+}
+
+export function buildGuide({ source, version, tauriVersion, sample, sizes }) {
+  const versions = [...source.matchAll(/^适用于 Blue Editor v(\d+\.\d+\.\d+)\r?$/gm)];
+  requireValid(versions.length === 1 && versions[0][1] === version && tauriVersion === version, '手册、应用与 package.json 版本不一致');
+  const { html, sections } = parseGuide(source);
+  const nav = [...tools, ...sections.map(h => [h.id, h.text])].map(([id,title]) => `<a href="#${id}">${esc(title)}</a>`).join('\n');
+  return `<!doctype html>
+<!-- 由 docs/USER_GUIDE.md 和 src/ui/helpCatalog.ts 生成，请运行 npm run guide:build 更新。 -->
+<html lang="zh-CN" data-skin="porcelain"><head><meta charset="utf-8">
+<meta http-equiv="Content-Security-Policy" content="${csp}"><meta name="viewport" content="width=device-width, initial-scale=1">
+<title>使用手册 · Blue Editor</title><link rel="icon" href="../assets/app-icon.svg"><link rel="stylesheet" href="../themes.css"><link rel="stylesheet" href="./guide.css"><script defer src="./guide.js"></script></head>
+<body><a class="skip" href="#manual">跳到正文</a><header><a href="../">← 返回官网</a><h1>使用手册</h1>适用于 Blue Editor v${version}</header>
+<div id="search" hidden><label for="query">搜索手册</label><input id="query" type="search" placeholder="试试中文排版、快捷键或问题" autocomplete="off"><span role="status"></span><div id="results" hidden></div></div>
+<noscript>可用浏览器的页内查找搜索手册。</noscript>
+<div class="layout"><details id="contents" open><summary>目录</summary><nav aria-label="使用手册目录">${nav}</nav></details>
+<main>${renderTools(sections, sample, sizes)}<section id="manual" tabindex="-1">${html}</section></main></div></body></html>
+`;
+}
+
+export function validatePage(html, home, sample) {
+  const { document } = new JSDOM(html).window;
+  const landing = new JSDOM(home).window.document;
+  const files = ['../themes.css','../assets/app-icon.svg','./guide.css','./guide.js',`./assets/${sample.filename}`, ...figures.map(([id]) => `./assets/${id}.webp`)];
+  const tags = 'html head meta title link script body a header h1 div label input span noscript details summary nav main h2 article h3 p small img fieldset legend select option table caption thead tbody tr th td kbd section ol ul li strong code pre'.split(' ');
+  const attrs = 'id class lang data-skin charset http-equiv content name rel href defer src for type placeholder autocomplete role hidden open aria-label tabindex data-search data-search-alias download width height loading decoding alt value scope data-platform data-group start'.split(' ');
+  const ids = new Set();
+  for (const el of document.querySelectorAll('*')) {
+    requireValid(tags.includes(el.localName) && el.getAttributeNames().every(a => attrs.includes(a)), `不支持的元素或属性 ${el.localName}`);
+    if (el.id) {
+      requireValid(!ids.has(el.id), `重复 ID ${el.id}`);
+      ids.add(el.id);
+    }
+    if (el.hasAttribute('src') || el.localName === 'link') requireValid(files.includes(el.getAttribute('src') ?? el.getAttribute('href')), '静态资源不在清单中');
+    if (el.localName === 'meta' && el.httpEquiv) requireValid(el.httpEquiv === 'Content-Security-Policy' && el.content === csp, 'CSP 错误');
+  }
+  requireValid(document.querySelectorAll('meta[http-equiv]').length === 1 && document.scripts.length === 1 && document.scripts[0].getAttribute('src') === './guide.js' && !document.scripts[0].textContent, '手册脚本或 CSP 异常');
+  for (const a of document.links) {
+    const href = a.getAttribute('href');
+    if (href === '../' || href === `./assets/${sample.filename}`) continue;
+    if (href.startsWith('../#')) {
+      requireValid(landing.getElementById(href.slice(4).split('=')[0]) && /^\.\.\/#(download|try=(cn-fix|split|themes|wechat|quote))$/.test(href), `首页目标错误 ${href}`);
+    } else {
+      const id = fragment(href);
+      requireValid(id === undefined || document.getElementById(id), `手册目标错误 ${href}`);
+    }
+  }
+  const entries = [...landing.querySelectorAll('a[href]:not(#try-note a)')].map(a => a.getAttribute('href')).filter(h => h.startsWith('./guide/'));
+  requireValid(entries.filter(h => h === './guide/').length === 3 && entries.length === 6 && [1,5,8].every(n => entries.some(h => h.startsWith(`./guide/#${n}-`) && document.getElementById(decodeURIComponent(h.slice(9))))), '首页手册入口错误');
+  return files;
+}
+
+export function run(check, base = root) {
+  const path = name => resolve(base, name);
+  const read = name => readFileSync(path(name), 'utf8');
+  const json = name => JSON.parse(read(name));
+  const sample = json('docs/guide-sample.json');
+  requireValid(/^mountain-letter-v\d+\.\d+\.\d+\.epub$/.test(sample.filename), '样书文件名错误');
+  verifySample(sample, readFileSync(path(`website/guide/assets/${sample.filename}`)));
+  const sizes = Object.fromEntries(figures.map(([id]) => [id, imageSize(readFileSync(path(`website/guide/assets/${id}.webp`)), id)]));
+  const html = buildGuide({ source: read('docs/USER_GUIDE.md'), version: json('package.json').version, tauriVersion: json('src-tauri/tauri.conf.json').version, sample, sizes });
+  for (const file of validatePage(html, read('website/index.html'), sample)) {
+    requireValid(existsSync(path(`website/guide/${file}`)), `缺少静态文件 ${file}`);
+  }
+  const output = path('website/guide/index.html');
+  if (existsSync(output) && readFileSync(output).equals(Buffer.from(html))) return;
+  requireValid(!check, '手册缺失或过期，请运行 npm run guide:build');
+  writeFileSync(output, html);
+}
+if (process.argv[1] && resolve(process.argv[1]) === fileURLToPath(import.meta.url)) run(process.argv.includes('--check'));

@@ -26,8 +26,8 @@ function setSkin(id) {
   for (const button of $$('[data-theme]')) button.setAttribute('aria-pressed', button.dataset.theme === skin);
   document.dispatchEvent(new Event('skinchange'));
 }
-for (const [id, name, page, panel, accent] of skins) {
-  for (const parent of [$('#palette'), $('#swatches')]) {
+function renderSkins(parent) {
+  for (const [id, name, page, panel, accent] of skins) {
     const button = document.createElement('button');
     button.dataset.theme = id;
     button.setAttribute('aria-label', name);
@@ -49,6 +49,7 @@ for (const [id, name, page, panel, accent] of skins) {
     parent.append(button);
   }
 }
+for (const parent of $$('#palette, #swatches, #try-skins')) renderSkins(parent);
 try { setSkin(localStorage.getItem('blue-editor:skin')); } catch { setSkin('porcelain'); }
 
 const commands = {

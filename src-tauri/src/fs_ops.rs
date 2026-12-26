@@ -755,39 +755,9 @@ enum FileIdentity {
 }
 
 #[cfg(windows)]
-#[repr(C)]
-struct ByHandleFileInformation {
-    file_attributes: u32,
-    creation_time: [u32; 2],
-    last_access_time: [u32; 2],
-    last_write_time: [u32; 2],
-    volume_serial_number: u32,
-    file_size_high: u32,
-    file_size_low: u32,
-    number_of_links: u32,
-    file_index_high: u32,
-    file_index_low: u32,
-}
-
-#[cfg(windows)]
-#[link(name = "kernel32")]
-unsafe extern "system" {
-    fn GetFileInformationByHandle(file: *mut std::ffi::c_void, info: *mut ByHandleFileInformation) -> i32;
-}
-
-#[cfg(windows)]
 fn file_identity(file: &fs::File) -> Option<FileIdentity> {
-    use std::os::windows::io::AsRawHandle;
-    let mut info = std::mem::MaybeUninit::<ByHandleFileInformation>::zeroed();
-    let ok = unsafe { GetFileInformationByHandle(file.as_raw_handle(), info.as_mut_ptr()) };
-    if ok == 0 {
-        return None;
-    }
-    let info = unsafe { info.assume_init() };
-    Some(FileIdentity::Windows {
-        volume_serial: info.volume_serial_number,
-        file_index: ((info.file_index_high as u64) << 32) | info.file_index_low as u64,
-    })
+    let (volume_serial, file_index) = crate::common::windows_file_identity(file)?;
+    Some(FileIdentity::Windows { volume_serial, file_index })
 }
 
 #[cfg(unix)]

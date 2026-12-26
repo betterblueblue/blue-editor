@@ -1107,24 +1107,49 @@ async function checkQuoteCardFlow(cdp) {
   }
   await cdp.send('Input.dispatchMouseEvent', { type: 'mouseReleased', x: end.x, y: end.y, button: 'left', buttons: 0, clickCount: 1 });
 
-  // 等选区浮动栏出现
-  let button;
+  // 拖选途中浮动栏就可能出现。跨帧采样，等完整选区和按钮位置都稳定后再点击。
+  const sampleButton = () => cdp.evaluate(`(async () => {
+    await new Promise((resolve) => {
+      const finish = () => {
+        clearTimeout(timer);
+        cancelAnimationFrame(frame);
+        resolve();
+      };
+      const frame = requestAnimationFrame(finish);
+      const timer = setTimeout(finish, 300);
+    });
+    const selected = window.getSelection()?.toString() || '';
+    const bar = document.getElementById('bubble-bar');
+    const btn = bar && !bar.classList.contains('hidden') &&
+      [...bar.querySelectorAll('button')].find((item) => (item.textContent || '').includes('金句卡'));
+    if (!btn) return { selected, button: null };
+    const r = btn.getBoundingClientRect();
+    const button = { x: r.left + r.width / 2, y: r.top + r.height / 2, width: r.width, height: r.height, text: btn.textContent };
+    const hit = document.elementFromPoint(button.x, button.y);
+    return {
+      selected, button, onButton: btn.contains(hit),
+      elementFromPoint: hit && { tag: hit.localName, id: hit.id, className: hit.getAttribute('class'), text: hit.textContent?.slice(0, 60) },
+    };
+  })()`);
+  let button, previous, beforeClick;
   try {
-    button = await waitFor('选区浮动栏出现', () => cdp.evaluate(`(() => {
-      const bar = document.getElementById('bubble-bar');
-      if (!bar || bar.classList.contains('hidden')) return null;
-      const btn = [...bar.querySelectorAll('button')].find((item) => (item.textContent || '').includes('金句卡'));
-      if (!btn) return null;
-      const r = btn.getBoundingClientRect();
-      if (r.width <= 0 || r.height <= 0) return null;
-      return { x: r.left + r.width / 2, y: r.top + r.height / 2, width: r.width, height: r.height, text: btn.textContent };
-    })()`), { timeout: 5000, interval: 60 });
-  } catch {
+    button = await waitFor('完整选区和金句卡按钮位置稳定', async () => {
+      beforeClick = await sampleButton();
+      const { selected, button: current, onButton } = beforeClick;
+      if (selected !== SENTENCE || !onButton || !(current.width > 0 && current.height > 0)) {
+        previous = null;
+        return null;
+      }
+      const stable = previous && ['x', 'y', 'width', 'height'].every((key) => current[key] === previous[key]);
+      previous = current;
+      return stable ? current : null;
+    }, { timeout: 5000, interval: 60 });
+  } catch (err) {
     const selected = await cdp.evaluate(`window.getSelection()?.toString() || ''`);
     return {
       pass: false,
-      problems: [`真实鼠标拖选后浮动栏没有出现（当前选区=${JSON.stringify(selected)}）`],
-      details: { target, selected },
+      problems: [`真实鼠标拖选后金句卡按钮未稳定或无法命中（当前选区=${JSON.stringify(selected)}）：${err.message}`],
+      details: { target, selected, beforeClick },
     };
   }
   const selectedText = await cdp.evaluate(`window.getSelection()?.toString() || ''`);
@@ -1179,7 +1204,7 @@ async function checkQuoteCardFlow(cdp) {
     pass: problems.length === 0,
     problems,
     summary: `拖选「${selectedText}」→ 点击金句卡 → 弹窗保持打开、页签=${opened.activeTab}、#card-text 一致 → Escape 已关闭`,
-    details: { target, button, selectedText, opened, closed },
+    details: { target, button, selectedText, beforeClick, opened, closed },
   };
 }
 

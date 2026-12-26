@@ -138,7 +138,15 @@ fn normalize_path_text(p: &Path) -> String {
     }
 }
 
-/// 目录身份：Unix 用 (dev, ino)，其他平台用规范化后的真实路径键。
+#[cfg(windows)]
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+enum DirId {
+    // 改名后即使物理编号不变，也要为新路径单独注册监听。
+    Physical { key: String, volume_serial: u32, file_index: u64 },
+    Fallback { key: String, created: u64 },
+}
+
+#[cfg(not(windows))]
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 struct DirId {
     #[cfg(unix)]
@@ -147,9 +155,6 @@ struct DirId {
     ino: u64,
     #[cfg(not(unix))]
     key: String,
-    /// Windows 目录创建时间：同一路径删除后重建时用来区分新旧目录身份。
-    #[cfg(windows)]
-    created: u64,
 }
 
 fn dir_id_of(meta: &fs::Metadata, real: &Path) -> DirId {
@@ -163,8 +168,21 @@ fn dir_id_of(meta: &fs::Metadata, real: &Path) -> DirId {
     {
         #[cfg(windows)]
         {
-            use std::os::windows::fs::MetadataExt;
-            DirId { key: path_key(real), created: meta.creation_time() }
+            use std::os::windows::fs::{MetadataExt, OpenOptionsExt};
+            const FILE_FLAG_BACKUP_SEMANTICS: u32 = 0x0200_0000;
+            // NTFS 可能让重建的同名目录继承旧创建时间。只查询属性，允许并发读写和删除。
+            let identity = fs::OpenOptions::new()
+                .access_mode(0)
+                .share_mode(0x1 | 0x2 | 0x4)
+                .custom_flags(FILE_FLAG_BACKUP_SEMANTICS)
+                .open(real).ok()
+                .and_then(|file| crate::common::windows_file_identity(&file));
+            match identity {
+                Some((volume_serial, file_index)) => DirId::Physical {
+                    key: path_key(real), volume_serial, file_index,
+                },
+                None => DirId::Fallback { key: path_key(real), created: meta.creation_time() },
+            }
         }
         #[cfg(not(windows))]
         {
@@ -3838,6 +3856,131 @@ mod tests {
     #[test]
     fn r3_retry_after_directory_disappears() {
         check_retry_after_rebuild(false);
+    }
+
+    #[cfg(windows)]
+    fn recreate_with_same_creation_time(docs: &Path, before: &fs::Metadata) {
+        use std::os::windows::fs::{FileTimesExt, MetadataExt, OpenOptionsExt};
+
+        fs::create_dir(docs).unwrap();
+        // 主动复制创建时间，即使本机关闭了 NTFS 隧道机制也能覆盖这个场景。
+        const FILE_WRITE_ATTRIBUTES: u32 = 0x100;
+        const FILE_FLAG_BACKUP_SEMANTICS: u32 = 0x0200_0000;
+        fs::OpenOptions::new().access_mode(FILE_WRITE_ATTRIBUTES)
+            .custom_flags(FILE_FLAG_BACKUP_SEMANTICS).open(docs).unwrap()
+            .set_times(fs::FileTimes::new().set_created(before.created().unwrap())).unwrap();
+        assert_eq!(before.creation_time(), fs::metadata(docs).unwrap().creation_time());
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn r3_ntfs_same_creation_time_rebinds() {
+        let dir = TempDir::new();
+        let old = dir.join("docs/old.md");
+        let docs = old.parent().unwrap();
+        let name = old.to_str().unwrap();
+        fs::write(&old, "initial").unwrap();
+        let st = FileWatcherState::default();
+        let sink = TestSink::new();
+        st.watch_impl(name, sink.clone()).unwrap();
+        let original = reg_id_of(&st.shared, name);
+        let before = fs::metadata(docs).unwrap();
+        let old_id = dir_id_of(&before, docs);
+        let saved = dir.path().join("saved");
+        fs::rename(docs, &saved).unwrap();
+        recreate_with_same_creation_time(docs, &before);
+        let moved = resolve_existing_dir(&saved).unwrap().id;
+        assert_ne!(old_id, moved);
+        let current = resolve_existing_dir(docs).unwrap().id;
+        assert_ne!(old_id, current);
+        let DirId::Physical { key, volume_serial, file_index } = old_id else {
+            panic!("应取得 NTFS 目录的物理编号");
+        };
+        assert_eq!(moved, DirId::Physical { key: path_key(&saved), volume_serial, file_index });
+        assert!(matches!(current, DirId::Physical { key: ref k, file_index: i, .. }
+            if *k == key && i != file_index));
+        fs::write(&old, "initial").unwrap();
+        let new = docs.join("new.md");
+        fs::write(&new, "new").unwrap();
+        st.watch_impl(new.to_str().unwrap(), sink.clone()).unwrap();
+        assert_eq!(lock_shared(&st.shared).files[&original].parent, current);
+        assert_eq!(st.lock_inner().watches.len(), 1);
+        st.unwatch_impl(new.to_str().unwrap()).unwrap();
+        st.unwatch_impl(name).unwrap();
+        st.shutdown();
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn r3_renamed_and_recreated_dirs_watch_independently() {
+        let dir = TempDir::new();
+        let old = dir.join("docs/old.md");
+        let docs = old.parent().unwrap();
+        let saved = dir.path().join("saved");
+        let other = saved.join("other.md");
+        let new = docs.join("new.md");
+        let old_name = old.to_str().unwrap();
+        let other_name = other.to_str().unwrap();
+        let new_name = new.to_str().unwrap();
+        let st = FileWatcherState::default();
+        let sink = TestSink::new();
+        fs::write(&old, "initial").unwrap();
+        st.watch_impl(old_name, sink.clone()).unwrap();
+        let original = reg_id_of(&st.shared, old_name);
+        let before = fs::metadata(docs).unwrap();
+        fs::rename(docs, &saved).unwrap();
+        fs::write(&other, "other").unwrap();
+        st.watch_impl(other_name, sink.clone()).unwrap();
+        recreate_with_same_creation_time(docs, &before);
+        fs::write(&old, "initial").unwrap();
+        fs::write(&new, "new").unwrap();
+        st.watch_impl(new_name, sink.clone()).unwrap();
+
+        let current = resolve_existing_dir(docs).unwrap().id;
+        let moved = resolve_existing_dir(&saved).unwrap().id;
+        assert_ne!(current, moved);
+        assert_eq!(st.lock_inner().watches.len(), 2);
+        let other_reg = reg_id_of(&st.shared, other_name);
+        let new_reg = reg_id_of(&st.shared, new_name);
+        {
+            let sh = lock_shared(&st.shared);
+            assert!(sh.dirs[&current].active && sh.dirs[&moved].active);
+            assert_eq!(sh.files[&original].parent, current);
+            assert_eq!(sh.files[&new_reg].parent, current);
+            assert_eq!(sh.files[&other_reg].parent, moved);
+        }
+        // 等注册时的复查结束，再逐个写入，避免把复查通知当作外部修改。
+        std::thread::sleep(Duration::from_millis(700));
+        let check_edit = |name: &str, text: &str| {
+            sink.take_files();
+            fs::write(name, text).unwrap();
+            assert!(wait_until(Duration::from_secs(3), || sink.files().iter()
+                .any(|e| e.path == name && e.kind == "modified")), "{name} 未收到 {text} 的修改通知");
+        };
+        for name in [other_name, new_name, old_name] {
+            check_edit(name, "external one");
+            st.watch_impl(name, sink.clone()).unwrap();
+        }
+        assert_eq!(st.lock_inner().watches.len(), 2);
+        st.unwatch_impl(new_name).unwrap();
+        check_edit(other_name, "external two");
+        check_edit(old_name, "external two");
+        st.unwatch_impl(old_name).unwrap();
+        assert_eq!(st.lock_inner().watches.len(), 1);
+        check_edit(other_name, "external three");
+        for name in [new_name, old_name] {
+            st.watch_impl(name, sink.clone()).unwrap();
+        }
+        st.unwatch_impl(other_name).unwrap();
+        assert_eq!(st.lock_inner().watches.len(), 1);
+        for name in [new_name, old_name] {
+            check_edit(name, "external four");
+            st.unwatch_impl(name).unwrap();
+        }
+        assert!(st.lock_inner().watches.is_empty());
+        st.shutdown();
+        assert!(st.lock_inner().handle.is_none());
+        assert!(lock_shared(&st.shared).dirs.is_empty());
     }
 
     #[cfg(windows)]

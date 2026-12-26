@@ -18,6 +18,41 @@ pub const THEME_CSS_MAX_BYTES: u64 = 512 * 1024;
 pub const LARGE_FILE_BYTES: u64 = 2_000_000;
 pub const MAX_FILE_BYTES: u64 = 10_000_000;
 
+#[cfg(windows)]
+#[repr(C)]
+struct ByHandleFileInformation {
+    file_attributes: u32,
+    creation_time: [u32; 2],
+    last_access_time: [u32; 2],
+    last_write_time: [u32; 2],
+    volume_serial_number: u32,
+    file_size_high: u32,
+    file_size_low: u32,
+    number_of_links: u32,
+    file_index_high: u32,
+    file_index_low: u32,
+}
+
+#[cfg(windows)]
+#[link(name = "kernel32")]
+unsafe extern "system" {
+    fn GetFileInformationByHandle(file: *mut std::ffi::c_void, info: *mut ByHandleFileInformation) -> i32;
+}
+
+/// 文件和目录共用卷序列号与文件索引，重命名不改变这两个值。
+#[cfg(windows)]
+pub(crate) fn windows_file_identity(file: &fs::File) -> Option<(u32, u64)> {
+    use std::os::windows::io::AsRawHandle;
+    let mut info = std::mem::MaybeUninit::<ByHandleFileInformation>::zeroed();
+    let ok = unsafe { GetFileInformationByHandle(file.as_raw_handle(), info.as_mut_ptr()) };
+    if ok == 0 {
+        return None;
+    }
+    let info = unsafe { info.assume_init() };
+    let index = ((info.file_index_high as u64) << 32) | info.file_index_low as u64;
+    Some((info.volume_serial_number, index))
+}
+
 #[derive(Debug)]
 pub enum ReadLimitError {
     Io(io::Error),

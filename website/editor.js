@@ -1,14 +1,21 @@
 'use strict';
 
+export function mountEditor(bench, { notify, guide = false }) {
+const $ = selector => bench.querySelector(selector);
+const $$ = selector => bench.querySelectorAll(selector);
+const root = document.documentElement;
+const sentence = '我用Markdown写了封信,想把山里的秋天寄给你。';
+const distance = '今天走了6公里,拍了32张照片。';
+const link = '回家后，再翻翻[中国植物志](https://www.iplant.cn/)，查一查那棵松树的名字。';
 const draft = `# 山中来信
 
-雨停了，山谷里还浮着薄雾。窗台上多了一枚松果，大概是昨夜的风送来的。
+${guide ? `${sentence}\n\n${distance}\n\n` : ''}雨停了，山谷里还浮着薄雾。窗台上多了一枚松果，大概是昨夜的风送来的。
 
 > 走得慢一点，才听得见竹叶上的雨，落了第二遍。
 
 ## 今天的手记
 
-今天走了6公里,拍了32张照片。我用Markdown写了封信,想把山里的秋天寄给你。
+${guide ? link : distance + sentence}
 
 - [x] 整理好渡口和茶亭的照片
 - [ ] 画出从渡口到茶亭的路线图
@@ -35,9 +42,8 @@ const distance = Math.hypot(300, 400)
 - 带上望远镜，去渡口看白鹭
 - 捎两包春茶，送给开船的老师傅
 
-回家后，再翻翻[中国植物志](https://www.iplant.cn/)，查一查那棵松树的名字。`;
+${guide ? '' : link}`.trim();
 
-const bench = $('#try');
 const article = $('#article');
 const source = $('#source');
 const outline = $('#toggle-outline');
@@ -49,7 +55,9 @@ const hints = {
 };
 source.value = draft;
 let undoText = null;
-let mode = 'daily';
+let mode = 'daily', platform = 'wechat', composing = false;
+bench.addEventListener('compositionstart', () => { composing = true; });
+bench.addEventListener('compositionend', () => { composing = false; });
 function stats() {
   const text = Array.from(article.children, block => block.textContent).join(' ');
   const han = text.match(/\p{Script=Han}/gu)?.length || 0;
@@ -67,6 +75,12 @@ $('#duration').addEventListener('click', event => {
 function resetUndo() {
   selectionText = '';
   undoText = null;
+  if (guide) {
+    cardText = '';
+    $('#original').hidden = true;
+    $('#comparison').hidden = true;
+    CSS.highlights?.delete('corrections');
+  }
   $('#typeset span').textContent = '一键排版';
 }
 function element(tag, text) {
@@ -81,12 +95,14 @@ function render(target, wechat = false) {
   const fragment = document.createDocumentFragment();
   const links = [];
   const headings = [];
-  const editable = !wechat && mode !== 'split';
+  const previewing = target !== article;
+  const editable = !previewing && mode !== 'split';
   function sync() {
     // 已合并的代码行保留原索引，保证后面的段落仍然写回对应位置。
     source.value = lines.filter(line => line !== null).join('\n');
     resetUndo();
     stats();
+    refresh();
   }
   function edit(node, update) {
     if (!editable) return;
@@ -117,7 +133,12 @@ function render(target, wechat = false) {
       if (match[2]) {
         if (wechat) {
           links.push(match[2]);
-          node.append(match[1], element('sup', `[${links.length}]`));
+          const marker = element('button', `[${links.length}]`);
+          const index = links.length - 1;
+          marker.onclick = () => reveal(target, target.querySelectorAll('ol li')[index]);
+          const sup = element('sup');
+          sup.append(marker);
+          node.append(match[1], sup);
         } else {
           const anchor = element('a', match[1]);
           anchor.href = match[2];
@@ -187,7 +208,7 @@ function render(target, wechat = false) {
       const checkbox = element('input');
       checkbox.type = 'checkbox';
       checkbox.checked = task[1] !== ' ';
-      checkbox.disabled = wechat;
+      checkbox.disabled = previewing;
       checkbox.setAttribute('aria-label', task[2]);
       const label = element('span');
       const update = () => { lines[row] = `- [${checkbox.checked ? 'x' : ' '}] ${task[2]}`; };
@@ -209,17 +230,36 @@ function render(target, wechat = false) {
       fragment.append(list);
       continue;
     }
+    const image = line.match(/^!\[([^\]]*)\]\(([^)]+)\)$/);
+    if (previewing && image) {
+      fragment.append(element('p', /^https?:\/\//i.test(image[2]) ? `网络图片 · ${image[1]}（演示不加载）` : wechat ? '[本地图片，请在后台重新上传]' : image[1]));
+      continue;
+    }
     const prefix = line.match(/^(?:#{1,6}|>) /)?.[0] || '';
     const tag = prefix.startsWith('#') ? (prefix === '# ' ? 'h2' : 'h3') : prefix ? 'blockquote' : 'p';
     const block = element(tag);
     inline(block, line.slice(prefix.length), value => { lines[row] = prefix + value; });
+    block.dataset.row = row;
     if (tag.startsWith('h')) headings.push(block);
     fragment.append(block);
   }
+  if (guide && wechat) {
+    const example = element('p', '本地插图示例');
+    example.className = 'placeholder';
+    example.append(element('strong', '[本地图片，请在后台重新上传]'));
+    (fragment.querySelector('sup')?.parentElement || fragment.firstElementChild)?.after(example);
+    if (!fragment.firstElementChild) fragment.append(example);
+  }
   if (wechat && links.length) {
     const list = element('ol');
-    for (const link of links) list.append(element('li', link));
-    fragment.append(element('h3', '参考链接'), list);
+    links.forEach((link, index) => {
+      const item = element('li', link);
+      const back = element('button', '回到原句 ↑');
+      back.onclick = () => reveal(target, target.querySelectorAll('sup button')[index]);
+      item.append(back);
+      list.append(item);
+    });
+    fragment.append(element('h3', '参考资料'), list);
   }
   if (!fragment.childElementCount && editable) {
     const blank = element('p');
@@ -228,22 +268,31 @@ function render(target, wechat = false) {
   }
   target.replaceChildren(fragment);
   if (target === article) syncScroll(source);
-  if (!wechat) {
+  if (!previewing) {
     stats();
-    if (mode === 'daily') updateOutline(headings);
+    if (guide) article.querySelector('p')?.classList.add('sample-line');
+    if (guide || mode === 'daily') updateOutline(headings);
   }
+}
+function reveal(pane, target) {
+  if (!target) return;
+  pane.scrollTop += target.getBoundingClientRect().top - pane.getBoundingClientRect().top - 36;
+  target.classList.remove('flash');
+  void target.offsetWidth;
+  target.classList.add('flash');
+  setTimeout(() => target.classList.remove('flash'), 2400);
 }
 function toggleOutline(visible) {
   outline.setAttribute('aria-expanded', visible);
 }
 outline.addEventListener('click', () => toggleOutline(outline.getAttribute('aria-expanded') !== 'true'));
-mobile.addEventListener('change', () => toggleOutline(!mobile.matches));
+mobile.addEventListener('change', () => toggleOutline(!guide && !mobile.matches));
 function updateOutline(headings) {
   const links = headings.map(heading => {
     const button = element('button', heading.textContent || '未命名章节');
     if (heading.tagName === 'H2') button.className = 'title';
     button.addEventListener('click', () => {
-      article.scrollTop = heading.offsetTop - 24;
+      reveal(article, heading);
       if (mobile.matches) toggleOutline(false);
     });
     heading.addEventListener('input', () => { button.textContent = heading.textContent || '未命名章节'; });
@@ -271,6 +320,8 @@ function format(text) {
   }).join('\n');
 }
 $('#typeset').addEventListener('click', () => {
+  if (composing) return;
+  const before = guide ? textNodes().map(node => node.data) : [];
   if (undoText !== null) {
     source.value = undoText;
     resetUndo();
@@ -285,11 +336,51 @@ $('#typeset').addEventListener('click', () => {
   }
   selectionText = '';
   render(article);
-  if (mode === 'wechat') render($('#preview'), true);
+  refresh();
+  if (guide && undoText !== null) highlight(before);
 });
+function textNodes() {
+  const walker = document.createTreeWalker(article, NodeFilter.SHOW_TEXT);
+  const nodes = [];
+  while (walker.nextNode()) nodes.push(walker.currentNode);
+  return nodes;
+}
+// 排版只会加空格或把半角标点连同前导空白换成全角标点。高亮独立于正文。
+function highlight(before) {
+  const changes = [];
+  const pairs = [];
+  textNodes().forEach((node, i) => {
+    const old = before[i];
+    if (old === undefined || old === node.data || format(old) !== node.data) return;
+    const next = element('p');
+    for (let j = 0, k = 0; j < node.length; j++) {
+      const char = node.data[j];
+      if (char === old[k]) { next.append(char); k++; continue; }
+      if (char !== ' ') { while (/[ \t]/.test(old[k])) k++; k++; }
+      const range = document.createRange();
+      range.setStart(node,j);
+      range.setEnd(node,j+1);
+      changes.push(range);
+      next.append(element('mark',char));
+    }
+    pairs.push(element('del', old),next);
+  });
+  $('#comparison').replaceChildren(...pairs);
+  $('#original').hidden = !pairs.length;
+  if (CSS.highlights) CSS.highlights.set('corrections',new Highlight(...changes));
+  else $('#comparison').hidden = false;
+}
+function refresh() {
+  if (mode === 'wechat') render($('#preview'), platform === 'wechat');
+  if (guide) {
+    drawCard();
+    bench.dispatchEvent(new Event('draftchange'));
+  }
+}
 source.addEventListener('input', () => {
   resetUndo();
   render(article);
+  refresh();
 });
 
 let scrollFrame, expected;
@@ -339,7 +430,7 @@ divider.addEventListener('keydown', event => {
 let selectionText = '', cardText = '';
 const cardButton = $('.modes [data-mode=card]');
 function rememberSelection() {
-  if (mode === 'card') return;
+  if (!guide && mode === 'card') return;
   const selection = window.getSelection();
   if (mode === 'split' && document.activeElement === source) {
     selectionText = source.value.slice(source.selectionStart, source.selectionEnd).trim();
@@ -347,6 +438,10 @@ function rememberSelection() {
     selectionText = article.contains(selection.anchorNode) && article.contains(selection.focusNode)
       ? selection.toString().trim() : '';
   } else if (article.contains(document.activeElement)) selectionText = '';
+  if (guide && selectionText) {
+    cardText = selectionText.replace(/\s+/g, ' ');
+    drawCard();
+  }
 }
 document.addEventListener('selectionchange', rememberSelection);
 source.addEventListener('select', rememberSelection);
@@ -363,12 +458,40 @@ function drawCard() {
   ctx.fillStyle = color('bg');
   ctx.fillRect(0, 0, 360, 300);
   ctx.fillStyle = color('accent');
+  if (guide) {
+    // 三层淡墨山脊随纸张换色，只占用署名右侧的留白。
+    ctx.save();
+    for (const [index,points] of [
+      [[126,300],[161,274],[197,268],[225,253],[248,248],[278,226],[315,240],[360,218]],
+      [[151,300],[201,285],[235,266],[263,273],[295,252],[328,236],[360,253]],
+      [[193,300],[224,289],[240,292],[271,281],[283,269],[304,264],[319,271],[360,246]],
+    ].entries()) {
+      ctx.globalAlpha = .062 + index * .032;
+      ctx.beginPath();
+      for (let n = 1; n < points.length; n++) {
+        const [left,y0] = points[n-1], [right,y1] = points[n];
+        for (let x=left; x<=right; x++) ctx.lineTo(x,y0+(y1-y0)*(x-left)/(right-left)+Math.sin(x*.35+index)*1.3+Math.sin(x*1.7)*.45);
+      }
+      ctx.lineTo(360,300);
+      ctx.fill();
+    }
+    ctx.globalAlpha = .33;
+    ctx.beginPath(); ctx.arc(238,228,8,0,Math.PI*2);ctx.fill();
+    ctx.restore();
+  }
   ctx.fillRect(297, 0, 20, 46);
   ctx.font = 'bold 62px Georgia';
   ctx.fillText('“', 32, 77);
   ctx.font = `600 21px ${style.getPropertyValue('--font-editor')}`;
   ctx.fillStyle = color('heading');
-  const excerpt = cardText || article.querySelector('blockquote')?.textContent || article.querySelector('p')?.textContent || article.textContent;
+  const first = article.querySelector('p')?.textContent.trim();
+  const excerpt = cardText || (guide ? first : '') || article.querySelector('blockquote')?.textContent || first || article.textContent.trim();
+  if (guide) {
+    $('#save').disabled = !excerpt;
+    $('#example').textContent = cardText ? '换用首段' : '换用引句';
+    $('#card-info').textContent = cardText ? '已取选中文字' : first ? '跟随第一段正文' : excerpt ? '首段为空，已取引句或余文' : '先写一句话';
+  }
+  if (!excerpt && guide) ctx.fillText('写一句话，或选一段文字',36,110);
   let visible = '', truncated = false;
   let line = '';
   let y = 110;
@@ -393,9 +516,10 @@ function drawCard() {
   ctx.font = `14px ${style.getPropertyValue('--font-ui')}`;
   ctx.fillText(article.querySelector('h2')?.textContent || 'Blue Editor', 36, 272, 285);
   canvas.setAttribute('aria-label', `金句卡片：${visible + line}`);
-  if (truncated) showNote('quote', '句子较长，图片只保留前四行。');
+  if (truncated && guide) $('#card-info').textContent = '句子较长，只取前四行';
+  else if (truncated) showNote('quote', '句子较长，图片只保留前四行。');
 }
-document.addEventListener('skinchange', () => { if (mode === 'card') drawCard(); });
+document.addEventListener('skinchange', () => { if (guide || mode === 'card') drawCard(); });
 $('#save').addEventListener('click', () => {
   canvas.toBlob(blob => {
     if (!blob) return notify('未能生成图片，请重试');
@@ -409,11 +533,16 @@ $('#save').addEventListener('click', () => {
 function changeMode(next) {
   cancelAnimationFrame(scrollFrame);
   expected = null;
-  hideNote();
-  if (next === 'card' && mode !== 'card') {
+  if (composing) return;
+  if (guide) {
+    if (next === 'card') rememberSelection();
+    if (next === 'wechat') platform = 'wechat';
+    toggleOutline(false);
+  } else hideNote();
+  if (!guide && next === 'card' && mode !== 'card') {
     rememberSelection();
     cardText = selectionText.replace(/\s+/g, ' ');
-  } else if (next !== 'card') cardText = '';
+  } else if (!guide && next !== 'card') cardText = '';
   selectionText = '';
   mode = next;
   bench.dataset.mode = mode;
@@ -421,6 +550,13 @@ function changeMode(next) {
   for (const button of $$('.modes button')) button.setAttribute('aria-pressed', button.dataset.mode === mode);
   article.onscroll = null;
   render(article);
+  if (guide) {
+    drawCard();
+    if (mode === 'wechat') publish(platform);
+    else if (mode === 'daily' && article.scrollTop > 0) article.scrollTop = 0;
+    bench.dispatchEvent(new Event('viewchange'));
+    return;
+  }
   if (mode === 'wechat') {
     render($('#preview'), true);
     showNote('wechat', '外链会放到文末。复制到知乎和掘金请用桌面版。');
@@ -438,6 +574,30 @@ bench.addEventListener('keydown', event => {
     changeMode(mode === 'immersive' ? 'daily' : 'immersive');
   }
 });
+function publish(id) {
+  platform = id;
+  const preview = $('#preview');
+  render(preview, id === 'wechat');
+  for (const button of $$('[data-publish]')) button.setAttribute('aria-pressed', button.dataset.publish === id);
+  $('#platform-note').textContent = id === 'wechat' ? '点上标看文末网址。普通网络图片保留，相对链接只留文字。' : '原链接可以直接打开，不生成脚注。';
+  for (const pane of [article,preview]) {
+    const target = pane.querySelector('a,sup button');
+    if (target) pane.scrollTop += target.getBoundingClientRect().top - pane.getBoundingClientRect().top - 110;
+  }
+}
+if (guide) {
+  for (const button of $$('[data-publish]')) button.onclick = () => publish(button.dataset.publish);
+  $('#original').onclick = () => { $('#comparison').hidden = !$('#comparison').hidden; };
+  changeMode('daily');
+  return { changeMode, draft, reveal, toggleOutline,
+    quote(text) { cardText = text; drawCard(); },
+    replace(value) {
+      if (composing) return;
+      source.value = value;
+      source.dispatchEvent(new Event('input'));
+    },
+  };
+}
 const note = $('#try-note');
 function hideNote() {
   note.hidden = true;
@@ -484,3 +644,4 @@ toggleOutline(!mobile.matches);
 changeMode('daily');
 applyTryHash();
 window.addEventListener('hashchange', applyTryHash);
+}

@@ -1,6 +1,9 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { cpSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { execFileSync } from 'node:child_process';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
 import MarkdownIt from 'markdown-it';
 import { JSDOM } from 'jsdom';
 import { buildGuide, imageSize, parseGuide, run, validatePage, verifySample } from '../../scripts/build-website-guide.mjs';
@@ -12,7 +15,30 @@ const version = JSON.parse(read('package.json')).version;
 const sizes = Object.fromEntries(['picgo','refresh','history','pdf','long-image'].map(id => [id,imageSize(readFileSync(`website/guide/assets/${id}.webp`),id)]));
 const data = { source, version, tauriVersion: version, sample, sizes };
 const html = buildGuide(data);
+import { HELP_GROUPS, SHORTCUTS } from '../../src/ui/helpCatalog.ts';
+import { excerpts } from '../../scripts/guide-page.mjs';
 const home = read('website/index.html');
+
+test('四组功能、双端按键、样书与公式都在 HTML 中',()=>{
+  const doc = new JSDOM(html).window.document;
+  const ids = (selector,attr)=>[...doc.querySelectorAll(selector)].map(el=>el.getAttribute(attr));
+  assert.deepEqual(ids('[data-card]','data-card'),Object.values(HELP_GROUPS).flat().map(card=>card.id));
+  assert.equal(doc.querySelectorAll('.shelf').length,4);
+  assert.deepEqual(ids('tr[data-group]','id'),Object.keys(SHORTCUTS).map(key=>'key-'+key));
+  for (const name of ['windows','mac']) assert.equal(doc.querySelectorAll(`td[data-platform=${name}]`).length,44);
+  assert.equal(doc.querySelectorAll('math').length,4);
+  assert.equal(doc.querySelectorAll('#book section').length,3);
+  assert.match(doc.querySelector('#book').textContent,/石桥边/);
+  assert.throws(()=>excerpts(Buffer.alloc(128)));
+  assert.doesNotMatch(html,/unsafe-inline|unsafe-eval|\.\.\/#try=|\u6587\u623f/);
+  for (const file of ['website/editor.js','website/skin.js','website/guide/guide.js','website/guide/practice.js']) assert.doesNotMatch(read(file),/innerHTML|eval\(|fetch\(/);
+});
+
+test('拒绝越权脚本、未知资源、危险 SVG 和内联样式',()=>{
+  for (const [from,to] of [['../skin.js','../app.js'],['type="module"','defer'],['../themes.css','../app.js'],['url(#grain)','url(https://bad.test)'],['<main>','<main style="display:none">'],['./assets/history.webp','./assets/unknown.webp'],['./guide.js','../editor.js']]) {
+    assert.throws(()=>validatePage(html.replace(from,to),home,sample));
+  }
+});
 
 test('首页皮肤文案与手册检索别名', () => {
   assert.match(home, /6 套浅深主题皮肤/);
@@ -20,10 +46,50 @@ test('首页皮肤文案与手册检索别名', () => {
   assert.match(html, /data-search-alias="左右分屏对照" id="task-split"/);
 });
 
+test('首页的三个手册入口和四个演示链接缺失、错链都应被拒绝', () => {
+  validatePage(html,home,sample);
+  for (const target of ['', '#online', '#task-epub', '#task-themes', '#demo-history']) {
+    const bad = home.replace(`href="./guide/${target}"`, 'href="./guide/#task-split"');
+    assert.throws(() => validatePage(html,bad,sample), /首页手册入口错误/);
+  }
+  assert.doesNotMatch(home,/unsafe-inline|unsafe-eval|\u6587\u623f/);
+  assert.ok(home.includes("default-src 'self'; connect-src https://api.github.com; object-src 'none'; base-uri 'none'; form-action 'none'; require-trusted-types-for 'script'"));
+});
+
+test('离线同步首页版本、日期、四个包和全部 MiB 标注', () => {
+  const dir = mkdtempSync(join(tmpdir(),'blue-home-'));
+  try {
+    const page = join(dir,'index.html'), fixture = join(dir,'release.json');
+    const repo = 'betterblueblue/blue-editor';
+    const names = {
+      windows:'Blue-Editor_99.0.0_x64-setup.exe', portable:'Blue-Editor-99.0.0-portable.exe',
+      silicon:'Blue-Editor_99.0.0_aarch64.dmg', intel:'Blue-Editor_99.0.0_x64.dmg',
+    };
+    const assets = Object.values(names).map((name,i) => ({
+      name, size: (i+1.25)*1048576, state: 'uploaded',
+      browser_download_url:`https://github.com/${repo}/releases/download/v99.0.0/${name}`,
+    }));
+    writeFileSync(page,home);
+    writeFileSync(fixture,JSON.stringify({tag_name:'v99.0.0',published_at:'2031-03-04T00:00:00Z',draft:false,prerelease:false,assets}));
+    const output = execFileSync(process.execPath,['.github/scripts/sync-website-release.mjs','--repo',repo,'--fixture',fixture,'--html',page],{encoding:'utf8'});
+    assert.match(output,/同步到 v99\.0\.0/);
+    const doc = new JSDOM(read(page)).window.document;
+    assert.equal(doc.querySelector('#version').textContent,'v99.0.0');
+    assert.equal(doc.querySelector('time').textContent,'2031-03-04');
+    assert.equal(doc.querySelectorAll('[data-size]').length,5);
+    for (const [i,id] of Object.keys(names).entries()) {
+      assert.equal(doc.getElementById(id).href,assets[i].browser_download_url);
+      const labels = doc.querySelectorAll(`[data-size="${id}"]`);
+      assert.equal(labels.length,id==='windows' ? 2 : 1);
+      for (const label of labels) assert.equal(label.textContent,`${i+1}.25 MiB`);
+    }
+  } finally { rmSync(dir,{recursive:true,force:true}); }
+});
+
 test('可重复生成，换行和平台不影响内容', () => {
   assert.equal(html, buildGuide({ ...data, source: source.replaceAll('\n','\r\n') }));
   assert.equal(html, read('website/guide/index.html'));
-  assert.doesNotMatch(html, /复制链接/);
+  assert.match(html, /关闭「上传后自动复制链接」/);
   assert.ok(!html.includes('\r'));
   assert.throws(() => buildGuide({ ...data, tauriVersion: '0' }), /版本/);
 });
@@ -67,7 +133,7 @@ test('图解尺寸、预算与原文逐段核对', () => {
   original.querySelector('p').remove();
   const manual = new JSDOM(html).window.document.querySelector('#manual');
   const blocks = node => [...node.querySelectorAll('h2,h3,p,li,summary,pre')].map(block => block.textContent.trim());
-  const expected = blocks(original).map(text => text.replace('关闭「上传后自动复制链接」', '关闭上传后自动复制图片地址的选项'));
+  const expected = blocks(original);
   assert.deepEqual(blocks(manual),expected);
 });
 

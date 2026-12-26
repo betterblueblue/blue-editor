@@ -3,12 +3,23 @@ import assert from 'node:assert/strict';
 import { spawn } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import { once } from 'node:events';
-import { existsSync, mkdtempSync, readFileSync, readdirSync, rmSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { createServer } from 'node:http';
 import { extname, join, resolve } from 'node:path';
 import { setTimeout as wait } from 'node:timers/promises';
 
 const profile = mkdtempSync(resolve('.guide-chrome-'));
+const downloads = join(profile,'downloads');
+mkdirSync(downloads);
+const transfers = new Map();
+const shots = process.env.GUIDE_SHOTS;
+async function snap(name, dir=shots) {
+  if (!dir) return;
+  mkdirSync(dir,{recursive:true});
+  await settle();
+  await wait(320);
+  writeFileSync(join(dir,name+'.png'),Buffer.from((await send('Page.captureScreenshot',{format:'png'})).data,'base64'));
+}
 const errors = [], requests = [];
 const mime = { '.html':'text/html; charset=utf-8', '.js':'text/javascript', '.css':'text/css', '.webp':'image/webp', '.svg':'image/svg+xml', '.epub':'application/epub+zip' };
 const server = createServer((req,res) => {
@@ -83,14 +94,14 @@ async function noOverflow() {
   assert.deepEqual(errors,[]);
 }
 async function download(selector,suffix) {
+  // 多次保存同名金句卡时，按 Chrome 分配的下载 ID 读取已完成的文件。
   await click(selector);
-  const file = await until(suffix, () => {
-    const names = readdirSync(profile);
-    if (names.some(name => name.endsWith('.crdownload'))) return false;
-    return names.find(name => name.endsWith(suffix) && readFileSync(join(profile,name)).length > 24);
-  });
-  const bytes = readFileSync(join(profile,file));
-  rmSync(join(profile,file));
+  const transfer = await until(suffix, () => [...transfers.values()].find(item=>item.suggestedFilename.endsWith(suffix) && item.state==='completed'));
+  const file = join(downloads,transfer.guid);
+  const bytes = readFileSync(file);
+  assert.equal(bytes.length,transfer.receivedBytes);
+  transfers.delete(transfer.guid);
+  rmSync(file);
   return bytes;
 }
 async function launch() {
@@ -108,17 +119,20 @@ async function launch() {
     const message = JSON.parse(data);
     if (message.id) return pending.get(message.id)?.(message);
     const {method,params} = message;
+    if (method==='Browser.downloadWillBegin') transfers.set(params.guid,params);
+    if (method==='Browser.downloadProgress' && transfers.has(params.guid)) Object.assign(transfers.get(params.guid),params);
     if (method === 'Runtime.exceptionThrown' || (method === 'Runtime.consoleAPICalled' && params.type === 'error') || (method === 'Log.entryAdded' && params.entry.level === 'error')) errors.push(JSON.stringify(params));
   };
   for (const domain of ['Runtime','Log','Page']) await send(domain+'.enable');
-  await send('Browser.setDownloadBehavior',{behavior:'allow',downloadPath:profile});
+  await send('Browser.setDownloadBehavior',{behavior:'allowAndName',downloadPath:downloads,eventsEnabled:true});
   await send('Page.addScriptToEvaluateOnNewDocument',{source:`
     const originalFetch = window.fetch;
     window.fetch = (url,...args) => {
       if (!String(url).startsWith('https://api.github.com/')) return originalFetch(url,...args);
+      if (location.pathname.endsWith('/guide/')) throw Error('手册不应请求版本接口');
       if (location.search) return Promise.reject(new Error('断网'));
       const names = ['Blue-Editor_99.0.0_x64-setup.exe','Blue-Editor-99.0.0-portable.exe','Blue-Editor_99.0.0_aarch64.dmg','Blue-Editor_99.0.0_x64.dmg'];
-      return Promise.resolve(Response.json({tag_name:'v99.0.0',published_at:'2026-01-01T00:00:00Z',assets:names.map(name=>({name,size:1000,browser_download_url:'https://github.com/betterblueblue/blue-editor/releases/download/v99.0.0/'+name}))}));
+      return Promise.resolve(Response.json({tag_name:'v99.0.0',published_at:'2026-01-01T00:00:00Z',assets:names.map((name,i)=>({name,size:(i+1.25)*1048576,browser_download_url:'https://github.com/betterblueblue/blue-editor/releases/download/v99.0.0/'+name}))}));
     };`});
 }
 async function viewport(width,height,zoom=1) {
@@ -126,11 +140,163 @@ async function viewport(width,height,zoom=1) {
   await send('Emulation.setTouchEmulationEnabled',{enabled:width<600});
   await send('Emulation.setPageScaleFactor',{pageScaleFactor:zoom});
 }
-async function guide() {
+async function workshop(width) {
+  await go('guide/?workshop='+width);
+  await noOverflow();
+  const mobile = width===390;
+  await check(`document.querySelectorAll('[data-card]').length===32 && document.querySelectorAll('.shelf').length===4`);
+  const first = '我用Markdown写了封信,想把山里的秋天寄给你。';
+  await check(`article.querySelector('p').textContent==='${first}' && article.querySelectorAll('p')[1].getBoundingClientRect().bottom<=article.getBoundingClientRect().bottom && document.querySelector('canvas').getBoundingClientRect().top<innerHeight && !document.activeElement.isContentEditable`);
+  await check(`!performance.getEntriesByType('resource').some(e=>/\\.epub|\\.webp|github|:36677\\//.test(e.name))`);
+  const colors = new Set();
+  for (const [skin,radius] of Object.entries({porcelain:13,dusk:9,paper:6,midnight:11,obsidian:3,editorial:2})) {
+    await evaluate(`document.querySelector('#palette [data-theme=${skin}]').click()`);
+    await check(`document.documentElement.dataset.skin==='${skin}' && getComputedStyle(document.querySelector('.manuscript')).borderRadius==='${radius}px' && getComputedStyle(article).backgroundColor===getComputedStyle(document.querySelector('.manuscript')).backgroundColor`);
+    colors.add(await evaluate(`document.querySelector('canvas').getContext('2d').getImageData(0,0,1,1).data.join()`));
+    if (skin==='obsidian') await check(`getComputedStyle(document.querySelector('.manuscript')).boxShadow==='none'`);
+    if (skin==='editorial') await check(`getComputedStyle(article.firstElementChild).borderBottomStyle==='double'`);
+    const name = mobile ? {porcelain:'06-mobile-porcelain-390',dusk:'07-mobile-dusk-390'} : {porcelain:'01-desktop-porcelain-hero',dusk:'02-desktop-dusk-hero',paper:'08-desktop-paper-hero',editorial:'09-desktop-editorial-hero'};
+    if (name[skin]) await snap(name[skin]);
+  }
+  assert.equal(colors.size,6);
+  if (mobile) {
+    const point = await evaluate(`(()=>{const r=document.querySelector('#example').getBoundingClientRect();return {x:r.x+r.width/2,y:r.y+r.height/2}})()`);
+    await evaluate(`document.querySelector('#example').scrollIntoView({block:'center'})`);
+    point.y = await evaluate(`document.querySelector('#example').getBoundingClientRect().top+20`);
+    await send('Input.dispatchTouchEvent',{type:'touchStart',touchPoints:[point]});
+    await send('Input.dispatchTouchEvent',{type:'touchEnd',touchPoints:[]});
+    await until('触屏取引句',()=>evaluate(`document.querySelector('canvas').ariaLabel.includes('走得慢一点')`));
+    await click('#example');
+  }
+  await click('.modes [data-mode=wechat]');
+  await check(`!!document.querySelector('#preview sup button') && !document.querySelector('#preview a') && document.querySelector('#preview').textContent.includes('[本地图片，请在后台重新上传]')`);
+  await click('#preview sup button');
+  await check(`!!document.querySelector('#preview ol li.flash') && document.querySelector('#preview').scrollTop>0`);
+  if (!mobile) await snap('03-desktop-editorial-wechat');
+  await click('#preview li button');
+  for (const id of ['zhihu','juejin']) {
+    await click(`[data-publish=${id}]`);
+    await check(`!!document.querySelector('#preview a[href*="iplant.cn"]') && !document.querySelector('#preview ol')`);
+  }
+  await click('#palette [data-theme=porcelain]');
+  await click('.modes [data-mode=daily]');
+  await evaluate(`article.scrollTop=0;scrollTo(0,0);const line=article.querySelector('p');line.focus();const pos=line.textContent.indexOf('秋天');getSelection().setBaseAndExtent(line.firstChild,pos,line.firstChild,pos+2)`);
+  await send('Input.insertText',{text:'初雪'});
+  await check(`source.value.includes('初雪') && document.querySelector('canvas').getAttribute('aria-label').includes('初雪')`);
+  const before = await evaluate('source.value');
+  await click('#typeset');
+  await check(`source.value.includes('我用 Markdown 写了封信，') && source.value.includes('今天走了 6 公里，拍了 32 张照片。') && CSS.highlights.get('corrections').size===8`);
+  await click('#original');
+  await check(`!comparison.hidden && comparison.textContent.includes('初雪')`);
+  await click('#typeset');
+  assert.equal(await evaluate('source.value'),before);
+  const png = await download('#save','.png');
+  assert.equal(png.subarray(0,8).toString('hex'),'89504e470d0a1a0a');
+  assert.deepEqual([png.readUInt32BE(16),png.readUInt32BE(20)],[720,600]);
+  assert.equal(png.toString('base64'),await evaluate(`document.querySelector('canvas').toDataURL().split(',')[1]`));
+  assert.equal((await download('#take','.md')).toString('utf8'),before);
+  for (const id of ['cn-fix','split','themes','quote','wechat']) {
+    await click(`#task-${id} h3 a`);
+    await check(`location.pathname==='/blue-editor/guide/' && source.value===${JSON.stringify(before)}`);
+    await noOverflow();
+  }
+  await click('#task-split h3 a');
+  await click('#article .todo input');
+  await check(`source.value.includes('- [ ] 整理好')`);
+  await evaluate(`source.focus();source.setSelectionRange(2,6)`);
+  await click('.modes [data-mode=card]');
+  await check(`document.querySelector('canvas').getAttribute('aria-label').endsWith('山中来信')`);
+  await evaluate(`document.querySelector('#online').scrollIntoView()`);
+  if (!mobile && shots) {
+    await until('排版提示消失',()=>evaluate(`!notice.textContent`));
+    await send('Input.dispatchMouseEvent',{type:'mouseMoved',x:20,y:15});
+    await snap('04-desktop-all-features-hub');
+  }
+  await click('#task-table a');
+  await click('#practice td');await click('#practice button');
+  await check(`document.querySelectorAll('#practice tr').length===4`);
+  await click('#task-slash a');await click('#practice .row:nth-child(2) button');
+  await check(`!!document.querySelector('#practice h2')`);
+  await click('#task-mermaid a');await click('#practice .row button:last-child');
+  await check(`popup.open && !!popup.querySelector('svg')`);await click('#close');
+  await click('#task-outline a');await click('#dock');await click('#headings button:nth-child(2)');
+  await check(`article.querySelector('h3').classList.contains('flash')`);
+  await click('#task-history a');
+  await until('时光机实景加载',()=>evaluate(`document.querySelector('#demo-history img').naturalWidth===960`));
+  await click('#demo-history .row:last-child button:nth-child(2)');
+  await check(`source.value.includes('秋天')`);
+  await click('#demo-history .row:last-child button:last-child');await check(`source.value.includes('初雪')`);
+  await click('#task-epub h3 a');
+  await click('#practice .row button:nth-child(2)');
+  await check(`document.querySelector('#practice .reader section:not([hidden])').textContent.includes('石桥边')`);
+  const bytes = await download('#practice a[download]','.epub');
+  assert.equal(createHash('sha256').update(bytes).digest('hex'),JSON.parse(readFileSync('docs/guide-sample.json')).sha256);
+  await check(`!document.querySelector('#task-epub a[download]').getClientRects().length`);
+  await click('#task-source h3 a');
+  await check(`source.clientWidth>document.querySelector('.desk').clientWidth*.8 && source.clientHeight>200 && !article.offsetWidth && !divider.offsetWidth`);
+  await evaluate(`source.focus();source.setSelectionRange(source.value.indexOf('初雪'),source.value.indexOf('初雪')+2)`);
+  await send('Input.insertText',{text:'秋天'});
+  await click('#task-split h3 a');
+  await check(`article.offsetWidth && source.offsetWidth && article.querySelector('p').textContent.includes('秋天')`);
+  await check(mobile ? `source.getBoundingClientRect().top>=article.getBoundingClientRect().bottom` : `source.getBoundingClientRect().left>=article.getBoundingClientRect().right`);
+  async function editSeason(from,word) {
+    await evaluate(`(()=>{const p=article.querySelector('p');p.focus();const at=p.textContent.indexOf('${from}');getSelection().setBaseAndExtent(p.firstChild,at,p.firstChild,at+2)})()`);
+    await send('Input.insertText',{text:word});
+  }
+  await click('.modes [data-mode=daily]');
+  await check(`article.querySelector('p').isContentEditable`);
+  await click('#task-find h3 a');
+  await evaluate(`document.querySelector('#practice input').select()`);
+  await send('Input.insertText',{text:'春天'});
+  await check(`!practice.querySelector('mark')`);
+  await editSeason('秋天','春天');
+  await check(`practice.querySelector('mark')?.textContent==='春天'`);
+  await click('#practice button');
+  await check(`article.querySelector('p').textContent.includes('初雪') && !practice.querySelector('mark')`);
+  await click('#task-copy h3 a');
+  await editSeason('初雪','春天');
+  await check(`practice.querySelector('textarea').value===source.value && source.value.includes('山里的春天')`);
+  await click('#task-reset a');
+  await check(`!!practice.querySelector('.style-paper.mess')`);
+  for (const type of ['keyDown','keyUp']) await send('Input.dispatchKeyEvent',{type,key:')',code:'Digit0',modifiers:11,windowsVirtualKeyCode:48});
+  await check(`!!practice.querySelector('.style-paper:not(.mess)')`);
+  await click('#task-command a');
+  await check(`popup.open`);
+  await evaluate('history.back()');
+  await until('后退关闭命令面板',()=>evaluate(`!popup.open && location.hash==='#task-reset' && lesson.dataset.scene==='reset' && document.activeElement===lesson`));
+  await click('#rescue');
+  await check(`!document.querySelector('.style-paper.mess')`);
+  await click('#task-command a');
+  await send('Input.insertText',{text:'检查更新'});
+  await check(`popup.querySelector('.commands button')?.textContent==='检查更新'`);
+  await press('Enter');
+  await check(`!popup.open && lesson.dataset.scene==='update' && location.hash==='#task-update'`);
+  await click('#task-mermaid a');
+  await click('#practice .row button:last-child');
+  await check(`popup.open && !!popup.querySelector('svg')`);
+  await evaluate('history.back()');
+  await until('后退关闭大图',()=>evaluate(`!popup.open && lesson.dataset.scene==='update' && document.activeElement===lesson`));
+  await evaluate('history.back()');
+  await until('回到命令演练不自动弹窗',()=>evaluate(`!popup.open && lesson.dataset.scene==='command' && document.activeElement===lesson`));
+  await settle();
+  await click('#practice button');
+  await check(`popup.open && document.activeElement===popup.querySelector('input')`);
+  await send('Input.insertText',{text:'松烟'});
+  assert.deepEqual(await evaluate(`[popup.querySelector('input').value,popup.querySelector('.commands button')?.textContent]`),['松烟','松烟']);
+  await press('Enter');
+  await check(`!popup.open && document.documentElement.dataset.skin==='dusk'`);
+  await click('#palette [data-theme=porcelain]');
+  await click('#task-export a');
+  await check(`document.querySelector('.export-grid button').disabled`);
+  await click('#practice .row button');
+  await check(`!document.querySelector('.export-grid button:disabled')`);
+  await noOverflow();
+}
+async function guide(width) {
   await go('guide/');
   await check(`document.querySelectorAll('#manual details').length===18 && !document.querySelector('#search').hidden`);
   await noOverflow();
-  await check(`getComputedStyle(document.body).backgroundColor==='rgb(252, 254, 255)' && document.querySelector('main').getBoundingClientRect().width<=1120`);
+  await check(`getComputedStyle(document.querySelector('.mist')).backgroundImage.includes('radial-gradient') && document.querySelector('main').getBoundingClientRect().width<=1120`);
   await check(`document.querySelectorAll('img[loading=lazy][decoding=async]').length===5`);
   assert.ok((await send('Page.captureScreenshot',{format:'png'})).data.length > 1000);
   await press('/');
@@ -151,6 +317,13 @@ async function guide() {
     await check(`query.value===${JSON.stringify(word)} && !!results.querySelector('mark')`);
     await noOverflow();
   }
+  const intents = [['公众号图片没了','faq-7','后台重新上传'],['Ctrl+Alt+C','key-code','复制 Markdown 源码'],['cmd+option+c','key-code','代码块'],['Ctrl+Shift+S','key-strike','另存为'],['⌘+Shift+S','key-strike','删除线'],['改丢了','part-61','撤销'],['找回旧稿','part-61','草稿'],['文件被别人改了','faq-16','暂停'],['图床测试成功却上传失败','faq-17','尚未验证'],['36677','faq-17','图床账号'],['长图不清晰','faq-8','12,000'],['样书','task-epub','离线'],['大文件不能导出','faq-13','2 MB'],['CSS 写坏了','faq-12','Ctrl+Alt+Shift+0']];
+  for (const [text,id,expected] of intents) {
+    await press('Escape');await send('Input.insertText',{text});
+    await check(`results.querySelector('a').hash==='#${id}' && results.firstChild.textContent.includes('${expected}') && results.firstChild.querySelectorAll('a').length===3`);
+    if (width===1366 && id==='faq-7') await snap('05-desktop-search-oral');
+  }
+  console.log(width+'px 口语首条通过',intents.map(([q,id])=>q+'→'+id).join(' '));
   for (const [word,id] of [['F1','help'],['Ctrl+S','save'],['⌘+S','save'],['Ctrl+Shift+P','command']]) {
     await click('#query');
     await press('Escape');
@@ -165,7 +338,7 @@ async function guide() {
     await send('Input.insertText',{text:word});
     await check(`(() => {
       const link=results.querySelector('a[href="#task-${id}"]'), snippet=link.querySelector('span');
-      return snippet.textContent.includes(' · ') && !/左右分屏对照|试一试|看步骤|下载示例电子书/.test(snippet.textContent)
+      return snippet.textContent.includes(' · ') && !/试一试|看步骤|下载 EPUB 样书/.test(snippet.textContent)
         && getComputedStyle(link).textDecorationLine==='none' && getComputedStyle(snippet).textDecorationLine==='none'
         && getComputedStyle(snippet).color===getComputedStyle(document.body).color;
     })()`);
@@ -177,7 +350,7 @@ async function guide() {
   }`);
   await press('Enter');
   await check(`location.hash==='#faq-18' && document.querySelector('#faq-18').open`);
-  await check(`!document.querySelector('#manual button, #manual input[readonly]') && !document.body.textContent.includes('复制链接')`);
+  await check(`!document.querySelector('#manual button, #manual input[readonly]') && document.body.textContent.includes('关闭「上传后自动复制链接」')`);
   await click('[value=mac]');
   await check(`document.querySelector('[data-platform=windows]').hidden`);
   await evaluate(`category.value='focus';category.dispatchEvent(new Event('change'))`);
@@ -198,10 +371,10 @@ async function guide() {
   }
   await evaluate('scrollTo(0,document.documentElement.scrollHeight)');
   await settle();
-  await check(`document.querySelector('nav a:last-child').getAttribute('aria-current')==='location'`);
+  await check(`document.querySelector('nav a[href="#常见误解与功能边界"]').getAttribute('aria-current')==='location'`);
   await check(`document.querySelector('[value=mac]').checked && document.querySelector('#faq-18').open`);
   await click('[value=windows]');
-  if (await evaluate('innerWidth<=900')) await click('#contents summary');
+  await click('#contents summary');
   await click('nav a:nth-child(4)');
   await settle();
   await check(`document.activeElement.id.startsWith('1-') && document.querySelector('nav [aria-current]').hash===location.hash`);
@@ -212,15 +385,78 @@ async function guide() {
   await check(`document.activeElement.closest('details')?.id==='faq-18'`);
   await evaluate('history.forward()');
   await until('前进到第一章',()=>evaluate(`document.activeElement.id.startsWith('1-')`));
-  const bytes = await download('#task-epub a[download]','.epub');
-  assert.equal(createHash('sha256').update(bytes).digest('hex'),JSON.parse(readFileSync('docs/guide-sample.json')).sha256);
+  await noOverflow();
+}
+async function homepage(width) {
+  const desktop = width===1366;
+  const dir = process.env.HOME_SHOTS;
+  await go('?offline');
+  await noOverflow();
+  await check(`!document.querySelector('#try,.guide-card,[contenteditable],canvas') && !performance.getEntriesByType('resource').some(e=>e.name.includes('/editor.js'))`);
+  assert.deepEqual(await evaluate(`[...document.querySelectorAll('nav a')].map(a=>[a.textContent,a.getAttribute('href')])`),
+    [['使用手册','./guide/'],['核心特性','#features'],['设计理念','#philosophy'],['下载','#download']]);
+  await check(`document.querySelector('.actions .primary').textContent==='下载 Blue Editor' && document.querySelector('.actions .secondary').textContent==='在线试写与手册 →'`);
+  await check(`document.querySelectorAll('.actions a[href="./guide/"],.tabs a[href="./guide/"]').length===2 && document.querySelectorAll('#palette button').length===6`);
+  await check(`document.querySelectorAll('.features article').length===4 && document.querySelectorAll('.philosophy-grid article').length===4 && document.querySelectorAll('#download .package').length===4`);
+  assert.deepEqual(await evaluate(`[...document.querySelectorAll('.features article a')].map(a=>a.getAttribute('href'))`),
+    ['./guide/#online','./guide/#task-epub','./guide/#task-themes','./guide/#demo-history']);
+  await check(`document.querySelector('.letter table') && document.querySelector('.letter blockquote') && document.querySelector('.letter h2').textContent==='山中来信'`);
+  await check(`document.querySelector('.product').getBoundingClientRect().bottom<=innerHeight`);
+  if (desktop) await check(`document.querySelector('.outline').getBoundingClientRect().left>document.querySelector('.letter').getBoundingClientRect().right`);
+  const colors = new Set();
+  for (const [id,name,radius] of [['porcelain','青瓷',13],['dusk','松烟',9],['paper','笺纸',6],['editorial','刊物',2],['midnight','深靛',11],['obsidian','玄石',3]]) {
+    await click(`#palette [data-theme=${id}]`);
+    await evaluate(`Promise.all(document.getAnimations().map(a=>a.finished.catch(()=>{}))).then(()=>true)`);
+    await check(`document.documentElement.dataset.skin==='${id}' && document.querySelector('#skin-name').textContent==='${name}' && document.querySelector('#palette [aria-pressed=true]').dataset.theme==='${id}'`);
+    await check(`getComputedStyle(document.querySelector('.letter')).borderRadius==='${radius}px'`);
+    if (id==='editorial') await check(`getComputedStyle(document.querySelector('.letter h2')).borderBottomStyle==='double'`);
+    if (id==='obsidian') await check(`[...document.querySelectorAll('.product,.letter,.outline')].every(el=>getComputedStyle(el).boxShadow==='none')`);
+    if (id==='dusk') await check(`getComputedStyle(document.querySelector('.letter blockquote')).color==='rgb(212, 163, 106)'`);
+    colors.add(await evaluate(`getComputedStyle(document.querySelector('.letter')).backgroundColor`));
+    await noOverflow();
+    if (id==='porcelain') await snap(desktop?'01-home-porcelain-desktop':'04-home-porcelain-mobile-390',dir);
+    if (desktop && id==='dusk') await snap('02-home-dusk-desktop',dir);
+  }
+  assert.equal(colors.size,6);
+  await click('#palette [data-theme=porcelain]');
+  await click('nav [href="#features"]');
+  await ready('?offline#features');
+  if (desktop) {
+    await check(`document.querySelector('.legend').getBoundingClientRect().bottom<=innerHeight`);
+    await snap('03-home-features-desktop',dir);
+  }
+  await evaluate(`Object.defineProperty(navigator,'clipboard',{value:{writeText:async text=>{window.copied=text}}})`);
+  for (const [name,command] of [['scoop','scoop install betterblueblue/blue-editor'],['brew','brew install --cask blue-editor']]) {
+    await click(`.install-shortcuts [data-copy=${name}]`);
+    await check(`window.copied.endsWith('${command}') && notice.textContent==='已复制安装命令'`);
+  }
+  await click('nav [href="#download"]');
+  await ready('?offline#download');
+  await check(`document.querySelector('#version').textContent!=='v99.0.0' && [...document.querySelectorAll('[data-size]')].every(el=>el.textContent.endsWith(' MiB'))`);
+  await go('');
+  await until('版本更新',()=>evaluate(`document.querySelector('#version').textContent==='v99.0.0'`));
+  assert.deepEqual(await evaluate(`[...document.querySelectorAll('[data-size]')].map(el=>el.textContent)`),['1.25 MiB','1.25 MiB','2.25 MiB','3.25 MiB','4.25 MiB']);
+  await check(`document.querySelector('time').textContent==='2026-01-01' && [...document.querySelectorAll('.package')].every(a=>a.href.startsWith('https://github.com/betterblueblue/blue-editor/releases/download/v99.0.0/'))`);
+  await check(`!/^Win/.test(navigator.platform) || document.querySelector('#quick').href===document.querySelector('#windows').href`);
+  await evaluate(`sessionStorage.removeItem('blue-editor:latest')`);
+  await click('.secondary');
+  await ready('guide/');
 }
 async function scenes() {
-  for (const [scene,mode] of Object.entries({'cn-fix':'daily',split:'split',themes:'daily',wechat:'wechat',quote:'daily'})) {
-    await go('guide/');
-    await click(`#task-${scene} a`);
-    await ready('#try='+scene);
-    await check(`document.querySelector('#try').dataset.mode==='${mode}' && !document.querySelector('#try-note').hidden`);
+  await go('?offline');
+  await send('Page.navigate',{url:base+'#try=//invalid.test'});
+  await ready('guide/');
+  await go('?offline');
+  await evaluate(`location.hash='try'`);
+  await ready('guide/');
+  for (const [scene,mode] of Object.entries({'cn-fix':'daily',split:'split',themes:'daily',wechat:'wechat',quote:'card'})) {
+    // 既检查直接打开的旧书签，也检查已在首页时改变地址片段。
+    if (scene==='themes' || scene==='quote') {
+      await go('?offline');
+      await evaluate(`location.hash='try=${scene}'`);
+    } else await send('Page.navigate',{url:base+'#try='+scene});
+    await ready('guide/#task-'+scene);
+    await check(`document.querySelector('#try').dataset.mode==='${mode}'`);
     await noOverflow();
     if (scene==='cn-fix') {
       const original = await evaluate('source.value');
@@ -237,6 +473,12 @@ async function scenes() {
         await settle();
         await check(`${to}===article ? article.scrollTop>0 : source.scrollTop<=1`);
       }
+      if (await evaluate('innerWidth<600')) {
+        await check('!divider.offsetWidth');
+        await noOverflow();
+        continue;
+      }
+      await check('divider.offsetWidth>0');
       const point = await evaluate(`(() => {const r=divider.getBoundingClientRect();return {x:r.x+r.width/2,y:r.y+20}})()`);
       await send('Input.dispatchMouseEvent',{type:'mouseMoved',...point});
       await send('Input.dispatchMouseEvent',{type:'mousePressed',...point,button:'left',buttons:1,clickCount:1});
@@ -250,39 +492,31 @@ async function scenes() {
         await press(key);
         await check(`divider.getAttribute('aria-valuenow')==='${ratio}'`);
       }
-      await evaluate(`source.focus();source.setSelectionRange(source.value.indexOf('我的草稿'), source.value.indexOf('我的草稿')+4)`);
-      await click('.modes [data-mode=card]');
-      await check(`canvas.getAttribute('aria-label').includes('我的草稿') && document.querySelector('#hint').textContent==='已取你选中的句子'`);
-      await evaluate(`location.hash='try=themes'`);
-      await ready('#try=themes');
+      await click('#task-themes h3 a');
       await check(`source.value.includes('我的草稿')`);
     } else if (scene==='themes') {
       for (const id of ['paper','editorial','midnight','obsidian','dusk','porcelain']) {
-        await click(`#try-skins [data-theme=${id}]`);
-        await check(`document.querySelectorAll('[data-theme=${id}][aria-pressed=true]').length===3 && document.documentElement.dataset.skin==='${id}'`);
+        await click(`#swatches [data-theme=${id}]`);
+        await check(`document.querySelectorAll('[data-theme=${id}][aria-pressed=true]').length===2 && document.documentElement.dataset.skin==='${id}'`);
       }
     } else if (scene==='wechat') {
       await check(`innerWidth<600 || document.querySelector('#preview').getBoundingClientRect().width===375`);
-      await click('#footnotes');
+      await click('#preview sup button');
       await check(`!document.querySelector('#preview a') && document.querySelector('#preview ol').textContent.includes('iplant.cn') && document.querySelector('#preview').scrollTop>0`);
     } else {
-      await evaluate(`location.hash='try'`);
-      await ready('#try');
-      await evaluate(`location.hash='try=quote'`);
-      await ready('#try=quote');
       await click('#example');
-      await check(`canvas.getAttribute('aria-label').includes('走得慢一点') && document.querySelector('#hint').textContent==='摘自文中引句或首段'`);
+      await check(`document.querySelector('canvas').getAttribute('aria-label').includes('走得慢一点')`);
       await click('.modes [data-mode=daily]');
       await press('F11');
-      await check(`bench.dataset.mode==='immersive'`);
+      await check(`document.querySelector('#try').dataset.mode==='immersive'`);
       await press('Escape');
-      await check(`bench.dataset.mode==='daily'`);
-      await evaluate(`const range = document.createRange();range.selectNodeContents(article.querySelector('p'));getSelection().removeAllRanges();getSelection().addRange(range)`);
+      await check(`document.querySelector('#try').dataset.mode==='daily'`);
       await click('.modes [data-mode=card]');
-      await check(`canvas.getAttribute('aria-label').includes('雨停了')`);
-      await check(`document.querySelector('#hint').textContent==='已取你选中的句子'`);
+      await check(`document.querySelector('#try').dataset.mode==='card' && document.querySelector('#save').offsetWidth`);
       await click('#palette [data-theme=paper]');
-      await check(`canvas.getAttribute('aria-label').includes('雨停了')`);
+      await check(`document.querySelector('canvas').getAttribute('aria-label').includes('走得慢一点')`);
+      await click('#palette [data-theme=porcelain]');
+      await settle();
       const png = await download('#save','.png');
       assert.equal(png.subarray(0,8).toString('hex'),'89504e470d0a1a0a');
       assert.deepEqual([png.readUInt32BE(16),png.readUInt32BE(20)],[720,600]);
@@ -294,25 +528,48 @@ try {
   await launch();
   for (const width of [1366,390]) {
     await viewport(width,width===1366?820:844);
-    await guide();
+    await homepage(width);
+    await workshop(width);
+    await guide(width);
     await scenes();
-    console.log(`${width}px 搜索、目录、问答、平台切换、五种试写和两种下载通过`);
+    console.log(`${width}px 首页双入口、六套皮肤、下载更新、#try 与五个场景跳转、手册搜索及演练通过`);
   }
   assert.equal(requests.filter(path=>path.endsWith('.epub')).length,2);
   await viewport(320,844);
+  await go('guide/?small');
+  await noOverflow();
+  await check(`document.querySelector('.modes').scrollWidth<=document.querySelector('.modes').clientWidth`);
+  await evaluate(`(async()=>{
+    for(const link of document.querySelectorAll('.shelf h3 a')) {
+      link.click(); await new Promise(r=>requestAnimationFrame(r));
+      if(popup.open) popup.close();
+      const root=document.documentElement;
+      if (root.scrollWidth>root.clientWidth || location.pathname!=='/blue-editor/guide/') throw Error(link.hash);
+    }
+  })()`);
   await go('guide/#faq-17');
   await noOverflow();
   await viewport(320,844,2);
   await check('visualViewport.scale===2');
   await noOverflow();
-  await evaluate('sessionStorage.clear()');
-  await go('?offline#try=split');
+  await evaluate(`sessionStorage.removeItem('blue-editor:latest')`);
+  await go('?offline');
   await check(`document.querySelector('#version').textContent!=='v99.0.0'`);
   await noOverflow();
   await send('Emulation.setScriptExecutionDisabled',{value:true});
   await send('Page.navigate',{url:base+'guide/'});
   await until('无脚本页面', () => evaluate(`location.href.endsWith('/guide/') && document.readyState==='complete'`).catch(()=>false));
   await check(`document.querySelector('#search').hidden && document.querySelectorAll('#manual details').length===18`);
+  await check(`Array.from(document.querySelectorAll('.shelf article')).every(card=>{
+    const link=card.querySelector('div a');
+    return link.offsetWidth && document.getElementById(decodeURIComponent(link.hash.slice(1))) && (!card.querySelector('p') || card.querySelector('p').offsetWidth);
+  })`);
+  await click('#task-epub h3 a');
+  await check(`location.hash==='#task-epub' && document.querySelector('#task-epub a[download]').offsetWidth`);
+  const sample = await download('#task-epub a[download]','.epub');
+  assert.equal(createHash('sha256').update(sample).digest('hex'),JSON.parse(readFileSync('docs/guide-sample.json')).sha256);
+  await click('#task-source div a');
+  await check(`location.hash===document.querySelector('#task-source div a').hash && document.querySelector('#manual :target').offsetWidth`);
   await click('#faq-17 summary');
   await check(`document.querySelector('#faq-17').open`);
   assert.deepEqual(errors,[]);

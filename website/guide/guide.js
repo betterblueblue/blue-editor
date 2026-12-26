@@ -1,4 +1,4 @@
-'use strict';
+import { scene } from './practice.js';
 const one = selector => document.querySelector(selector);
 const all = selector => [...document.querySelectorAll(selector)];
 const element = (tag, text) => {
@@ -8,7 +8,6 @@ const element = (tag, text) => {
 };
 const query = one('#query'), results = one('#results'), statusLine = one('[role=status]');
 const contents = one('#contents'), category = one('#category');
-const compact = matchMedia('(max-width: 900px)');
 const platformKey = 'blue-editor:guide-platform';
 let platform = /Mac/i.test(navigator.userAgentData?.platform || navigator.platform || navigator.userAgent) ? 'mac' : 'windows';
 try {
@@ -55,7 +54,7 @@ const index = all('[data-search]').map(node => {
   const chords = node.matches('tr') ? [...node.querySelectorAll('kbd')].map(key => normalize(key.textContent).text) : [];
   const copy = node.cloneNode(true);
   if (node.matches('li')) for (const child of copy.querySelectorAll('ol,ul')) child.remove();
-  if (node.matches('article')) for (const child of copy.querySelectorAll('div,a')) child.remove();
+  if (node.matches('article')) for (const child of copy.querySelectorAll(':scope > div,:scope > a,small')) child.remove();
   const body = node.matches('tr,article,details')
     ? [...copy.children].map(child => child.textContent.trim()).filter(Boolean).join(' · ')
     : copy.textContent.trim();
@@ -104,6 +103,47 @@ function resultLink({ entry, ranges }) {
   link.append(snippet);
   return link;
 }
+// 只维护说法与原文位置。原文和按键作用域均来自静态手册。
+const intents = [
+  [/公众号.*(图片|截图|图没|外链|链接)/,'faq-7','task-wechat'],
+  [/^(ctrl\+alt\+c|⌘\+⌥\+c)/,'key-code','task-copy','key-copy','faq-5'],
+  [/^(ctrl|⌘)\+shift\+s/,'key-strike','key-strike-example','key-saveAs'],
+  [/改丢了|找回旧稿|找回历史/,'part-61','demo-history'],
+  [/忘记保存|忘了保存/,'faq-11','task-backup'],
+  [/文件被别人改|别的软件改|外部修改/,'faq-16','demo-refresh'],
+  [/图床.*(成功|失败|连不上)|36677/,'faq-17','demo-picgo'],
+  [/长图.*(不清晰|模糊|变小)/,'faq-8','demo-long-image'],
+  [/样书/,'task-epub','task-epub'],
+  [/大文件.*导出/,'faq-13','task-large'],
+  [/css.*(写坏|乱了|重置)/,'faq-12','task-reset'],
+];
+function answer(intent) {
+  const [,id,action,other,faq] = intent;
+  const first = document.getElementById(id);
+  const box = element('div',''); box.className = 'answer';
+  const link = element('a',first.querySelector('summary,h3')?.textContent || (other ? query.value : one('#task-history h3').textContent));
+  link.href = '#'+id;
+  box.append(link);
+  const raw = first.querySelector('p')?.textContent || first.textContent;
+  if (other) {
+    for (const key of [id,other]) {
+      const th = document.getElementById(key).querySelector('th');
+      box.append(element('p',`${th.querySelector('small').textContent}　→　${th.firstChild.textContent}`));
+    }
+    if (faq) box.append(element('p',one('#faq-5 p').textContent.split('。')[1].split('；')[0]));
+  } else if (id === 'faq-17') {
+    const text = first.querySelector('li:nth-child(2)').textContent;
+    box.append(element('p',text.slice(text.indexOf('「连接成功'),text.indexOf('；'))+'。'+text.slice(text.indexOf('若客户端'))));
+  } else if (id === 'faq-12') box.append(element('p',raw.slice(raw.lastIndexOf('CSS'))));
+  else if (id === 'faq-8') box.append(element('p',raw.split('；')[0]+'。'+raw.split('。')[1]+'。'));
+  else box.append(element('p',id==='faq-16' ? raw.split('。大文档')[0]+'。' : raw));
+  const demo = element('a',action.startsWith('demo-') ? '看操作位置' : '看实际效果');
+  demo.href = '#'+action;
+  const full = element('a','展开完整章节');
+  full.href = '#'+(faq || (other ? one('#task-heading div a').hash.slice(1) : id === 'task-epub' ? one('#task-epub div a').hash.slice(1) : id));
+  box.append(demo,full);
+  return box;
+}
 let composing = false;
 function search(limit = 8) {
   if (composing) return;
@@ -121,8 +161,10 @@ function search(limit = 8) {
   }
   hits.sort((a,b) => a.rank-b.rank);
   results.hidden = false;
-  statusLine.textContent = `${hits.length} 条`;
-  if (!hits.length) results.append('没找到，试试换个关键词。');
+  const intent = intents.find(([pattern])=>pattern.test(value.replaceAll(' ','')));
+  if (intent) results.append(answer(intent));
+  statusLine.textContent = hits.length ? `${hits.length} 条` : '';
+  if (!hits.length && !intent) results.append('没找到，试试换个关键词。');
   results.append(...hits.slice(0,limit).map(resultLink));
   if (hits.length > limit) {
     const more = element('button','显示更多');
@@ -139,7 +181,7 @@ document.addEventListener('keydown', event => {
   if (event.key === '/' && !event.target.matches('input,textarea,select') && !event.target.isContentEditable) {
     event.preventDefault();
     query.focus();
-  } else if (event.key === 'Escape' && query.value) {
+  } else if (event.key === 'Escape' && event.target.closest('#search')) {
     event.preventDefault();
     query.value = '';
     query.focus();
@@ -153,38 +195,61 @@ document.addEventListener('focusin', event => {
   if (!one('#search').contains(event.target)) results.hidden = true;
 });
 
-function jump() {
+function jump(restoring = false) {
   let id;
   try { id = decodeURIComponent(location.hash.slice(1)); } catch { return; }
-  const target = document.getElementById(id);
-  if (!target) return;
+  let target = document.getElementById(id);
+  if (!target && id !== 'key-strike-example') return;
+  contents.open = false;
+  target = scene(id,restoring) || target;
+  const volume = target.closest('.volume');
+  if (volume) volume.open = true;
   if (target.hidden && target.matches('tr')) { category.value = ''; filterKeys(); }
-  if (compact.matches) contents.open = false;
   results.hidden = true;
   const question = target.closest('#manual details');
   if (question) question.open = true;
   const focus = question?.querySelector('summary') || target;
   if (!question) focus.tabIndex = -1;
-  focus.focus({ preventScroll: true });
-  focus.scrollIntoView();
+  if (!one('dialog[open]')) focus.focus({ preventScroll: true });
+  focus.scrollIntoView({block:'start'});
   track();
 }
 document.addEventListener('click', event => {
   const link = event.target.closest('a[href^="#"]');
-  if (!link || event.ctrlKey || event.metaKey || event.shiftKey || event.altKey) return;
+  if (!link || event.ctrlKey || event.metaKey || event.shiftKey || event.altKey) {
+    if (!contents.contains(event.target)) contents.open = false;
+    if (!one('#search').contains(event.target)) results.hidden = true;
+    return;
+  }
+  if (results.contains(link)) history.replaceState({search:query.value,y:scrollY},'');
   event.preventDefault();
   if (link.hash !== location.hash) history.pushState(null, '', link.hash);
   jump();
 });
-window.addEventListener('hashchange', jump);
-const nav = all('nav a').map(link => [link,document.getElementById(decodeURIComponent(link.hash.slice(1)))]);
+function closePopup() {
+  one('dialog[open]')?.close();
+}
+window.addEventListener('hashchange',()=>{
+  closePopup();
+  if (!history.state?.search) jump(true);
+});
+window.addEventListener('popstate',()=>{
+  closePopup();
+  if (history.state?.search) {
+    query.value = history.state.search;
+    query.focus({preventScroll:true});search();scrollTo(0,history.state.y);
+  }
+});
+const nav = all('nav a[href^="#"]').map(link => [link,document.getElementById(decodeURIComponent(link.hash.slice(1)))]);
+contents.addEventListener('toggle',()=>{ if (contents.open) results.hidden = true; });
 let frame, offset;
 function track() {
   if (frame) return;
   frame = requestAnimationFrame(() => {
     frame = null;
+    one('.mast').classList.toggle('stuck',scrollY>16);
     const atBottom = scrollY + innerHeight >= document.documentElement.scrollHeight - 4;
-    const current = atBottom ? nav.at(-1) : nav.filter(([,target]) => target.getBoundingClientRect().top <= offset+12).at(-1) || nav[0];
+    const current = atBottom ? nav.at(-1) : nav.filter(([,target]) => target.getClientRects().length && target.getBoundingClientRect().top <= offset+18).at(-1) || nav[0];
     for (const [link] of nav) {
       if (link === current[0]) link.setAttribute('aria-current','location');
       else link.removeAttribute('aria-current');
@@ -193,14 +258,17 @@ function track() {
 }
 window.addEventListener('scroll',track);
 function measure() {
-  offset = one('#search').offsetHeight + 16;
+  offset = one('.mast').offsetHeight + 16;
   document.body.style.setProperty('--offset',`${offset}px`);
   track();
 }
-contents.open = !compact.matches;
-compact.onchange = () => { contents.open = !compact.matches; };
+for (const volume of all('.volume')) volume.open = false;
+for (const [id,sceneId] of [[5,'copy'],[6,'mermaid'],[7,'wechat'],[8,'long-image'],[10,'pdf'],[11,'backup'],[12,'reset'],[13,'large'],[16,'refresh'],[17,'picgo']]) {
+  const link = element('a','看实际效果 →'); link.href = '#task-'+sceneId;one('#faq-'+id).append(link);
+}
 one('#filters').hidden = one('#search').hidden = false;
-new ResizeObserver(measure).observe(one('#search'));
+new ResizeObserver(measure).observe(one('.mast'));
 measure();
+document.documentElement.dataset.guideReady = '1';
 // 等浏览器完成初次锚点定位，再把焦点交给可按回车的问答标题。
-if (location.hash) window.addEventListener('load', () => requestAnimationFrame(jump), { once: true });
+if (location.hash) window.addEventListener('load', () => requestAnimationFrame(()=>jump()), { once: true });

@@ -186,7 +186,8 @@ function renderTools(sections, sample, sizes) {
 export function buildGuide({ source, version, tauriVersion, sample, sizes }) {
   const versions = [...source.matchAll(/^适用于 Blue Editor v(\d+\.\d+\.\d+)\r?$/gm)];
   requireValid(versions.length === 1 && versions[0][1] === version && tauriVersion === version, '手册、应用与 package.json 版本不一致');
-  const { html, sections } = parseGuide(source);
+  const webSource = source.replace('关闭「上传后自动复制链接」', '关闭上传后自动复制图片地址的选项');
+  const { html, sections } = parseGuide(webSource);
   const nav = [...tools, ...sections.map(h => [h.id, h.text])].map(([id,title]) => `<a href="#${id}">${esc(title)}</a>`).join('\n');
   return `<!doctype html>
 <!-- 由 docs/USER_GUIDE.md 和 src/ui/helpCatalog.ts 生成，请运行 npm run guide:build 更新。 -->

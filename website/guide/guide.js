@@ -197,26 +197,6 @@ function measure() {
   document.body.style.setProperty('--offset',`${offset}px`);
   track();
 }
-for (const target of all('#manual h2,#manual details')) {
-  const button = element('button','复制链接');
-  button.setAttribute('aria-label', `复制链接 · ${target.querySelector('summary')?.textContent || target.textContent}`);
-  target.append(button);
-  button.onclick = async () => {
-    const url = new URL('#'+target.id,location.href).href;
-    try {
-      await navigator.clipboard.writeText(url);
-      statusLine.textContent = '已复制';
-    } catch {
-      const input = target.querySelector('input') || document.createElement('input');
-      input.readOnly = true;
-      input.setAttribute('aria-label','请手动复制链接');
-      input.value = url;
-      target.append(input);
-      input.select();
-      statusLine.textContent = '请手动复制';
-    }
-  };
-}
 contents.open = !compact.matches;
 compact.onchange = () => { contents.open = !compact.matches; };
 one('#filters').hidden = one('#search').hidden = false;

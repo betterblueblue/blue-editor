@@ -23,6 +23,7 @@ test('首页皮肤文案与手册检索别名', () => {
 test('可重复生成，换行和平台不影响内容', () => {
   assert.equal(html, buildGuide({ ...data, source: source.replaceAll('\n','\r\n') }));
   assert.equal(html, read('website/guide/index.html'));
+  assert.doesNotMatch(html, /复制链接/);
   assert.ok(!html.includes('\r'));
   assert.throws(() => buildGuide({ ...data, tauriVersion: '0' }), /版本/);
 });
@@ -66,7 +67,8 @@ test('图解尺寸、预算与原文逐段核对', () => {
   original.querySelector('p').remove();
   const manual = new JSDOM(html).window.document.querySelector('#manual');
   const blocks = node => [...node.querySelectorAll('h2,h3,p,li,summary,pre')].map(block => block.textContent.trim());
-  assert.deepEqual(blocks(manual),blocks(original));
+  const expected = blocks(original).map(text => text.replace('关闭「上传后自动复制链接」', '关闭上传后自动复制图片地址的选项'));
+  assert.deepEqual(blocks(manual),expected);
 });
 
 test('校验过期和缺失文件时只读', () => {

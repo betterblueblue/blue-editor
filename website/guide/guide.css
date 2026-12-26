@@ -53,8 +53,6 @@ pre { padding: 12px }
 #manual details { padding: 12px 0; border-top: 1px solid var(--ui-border) }
 summary { color: var(--ui-heading) }
 #manual summary strong { font-weight: 500 }
-#manual button { font: .875rem var(--font-ui); color: var(--ui-accent); margin: 6px; vertical-align: middle }
-#manual input { width: 100%; font: 1rem var(--font-ui) }
 li { margin-block: .5em }
 [id],summary { scroll-margin-top: var(--offset,16px) }
 @media (min-width: 901px) {

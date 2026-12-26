@@ -177,9 +177,7 @@ async function guide() {
   }`);
   await press('Enter');
   await check(`location.hash==='#faq-18' && document.querySelector('#faq-18').open`);
-  await evaluate(`Object.defineProperty(navigator,'clipboard',{value:undefined, configurable:true})`);
-  await click('#faq-18 button');
-  await check(`document.querySelector('#faq-18 input[readonly]').value===location.href`);
+  await check(`!document.querySelector('#manual button, #manual input[readonly]') && !document.body.textContent.includes('复制链接')`);
   await click('[value=mac]');
   await check(`document.querySelector('[data-platform=windows]').hidden`);
   await evaluate(`category.value='focus';category.dispatchEvent(new Event('change'))`);

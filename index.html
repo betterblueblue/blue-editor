@@ -504,10 +504,10 @@
           <svg class="ui-ico" width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true" focusable="false"><path d="M18 6 6 18M6 6l12 12"/></svg>
         </button>
       </div>
-      <p class="muted-tip conflict-legend">红色为磁盘最新版本，绿色为你当前未保存的内容</p>
+      <p class="muted-tip conflict-legend">红色为磁盘最新版本，绿色为你当前未保存的内容。点「保留当前修改」或按 Esc 都不会改动你的稿子，自动保存会继续暂停，直到你处理完这次外部修改。</p>
       <div id="conflict-diff" class="hist-diff conflict-diff"></div>
       <div class="modal-foot">
-        <button type="button" class="secondary-btn" data-close-dialog="conflict-dialog">保留当前</button>
+        <button type="button" class="secondary-btn" data-close-dialog="conflict-dialog" autofocus>保留当前修改</button>
         <button id="conflict-btn-load" type="button" class="primary-btn">加载磁盘版本</button>
       </div>
     </div>

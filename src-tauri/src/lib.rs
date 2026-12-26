@@ -331,12 +331,16 @@ pub fn run() {
                 window_state::restore(&win, &settings);
                 let _ = win.set_focus();
             }
-            // Windows：窗口销毁时停止接收线程并释放登记标记（不在 CloseRequested 处理，用户可能取消）
-            #[cfg(windows)]
+            // 主窗口真正销毁时才释放进程级资源；可取消的关窗请求不拆监听。
             if let Some(win) = app.get_webview_window("main") {
                 let handle = app.handle().clone();
                 win.on_window_event(move |event| {
                     if matches!(event, tauri::WindowEvent::Destroyed) {
+                        if let Some(watcher) = handle.try_state::<FileWatcherState>() {
+                            watcher.shutdown();
+                        }
+                        // Windows：窗口销毁时停止接收线程并释放登记标记（不在 CloseRequested 处理，用户可能取消）
+                        #[cfg(windows)]
                         windows_open::shutdown(&handle);
                     }
                 });
@@ -386,6 +390,8 @@ pub fn run() {
             updater::download_and_launch_installer,
             watcher::watch_file,
             watcher::unwatch_file,
+            watcher::sync_watched_dirs,
+            fs_ops::stat_file_fingerprint,
         ])
         .build(context)
         .expect("启动 Blue Editor 失败");
@@ -397,6 +403,10 @@ pub fn run() {
             // 转发进程没有注册 DraftState 与会话锁：用 try_state 安全跳过退出保存
             if let Some(draft) = app_handle.try_state::<snapshots::DraftState>() {
                 draft.close();
+            }
+            // 退出兜底：幂等释放文件监听，迟到命令不会再次启动线程
+            if let Some(watcher) = app_handle.try_state::<FileWatcherState>() {
+                watcher.shutdown();
             }
             #[cfg(windows)]
             windows_open::shutdown(app_handle);

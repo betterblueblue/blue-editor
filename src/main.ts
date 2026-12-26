@@ -39,23 +39,39 @@ import { showConfirmDialog, showInputDialog } from './ui/dialogs';
 import { $ } from './ui/dom';
 import {
   bindExternalChangeBanner,
+  checkActiveOnFocus,
   handleExternalFileChange,
   initExternalSync,
   invalidateExternalReload,
+  isExternalProbePending,
+  noteSaveConflictPending,
+  notifySaveSettled as notifyExternalSaveSettled,
+  onDesktopFileEvent,
+  probeTabOnActivate,
   refreshExternalBanner,
+  refreshReferencedWatches,
   releaseWatch,
+  requestVerifyAfterSave,
+  resetExternalSyncState,
   retainWatch,
   showExternalConflictDiff, type SyncTab,
+  wakeExternalSyncActions,
   type ExternalSyncDeps,
 } from './ui/externalSync';
 import {
   bindFileTreeEvents,
   closeWorkspaceDir,
   deleteTreeItem,
+  disposeFileTree,
+  flushDeferredTreeRefresh,
   getSelectedTree,
   getWorkspaceDir,
   hasWorkspaceDir,
+  isTreeLocalBusy,
+  notifyTreeInteractionEnd,
+  requestSilentTreeRefresh,
   restoreWorkspaceDir,
+  retryWatchedDirsSync,
   highlightCurrentInTree,
   initFileTree, invalidateAssetParent,
   refreshFileTree,
@@ -123,7 +139,7 @@ import {
 } from './ui/updateDialog';
 import { initNativeFileDrop } from './ui/nativeFileDrop';
 import { openProjectRepo, presentToast } from './ui/projectShare';
-import { basename, isSamePath, isSameWindowsExternalPath, resolveLocalPath } from './ui/paths';
+import { basename, dirname, isSamePath, isSameWindowsExternalPath, resolveLocalPath } from './ui/paths';
 import type { DocTab as BaseTab } from './ui/types';
 import { deferToDialog, sourcePlainText, syncTabSnapshot } from './ui/tabSafety';
 import { WELCOME_MD } from './ui/welcome';
@@ -278,6 +294,8 @@ let closingTab: DocTab | null = null;
 let fileChanges = 0;
 const draftWrites = new Set<Promise<void>>();
 let activeTabId = '';
+/** 最近一次成功挂载到编辑器的标签：自动冲突对比只对已挂载的活动页弹出 */
+let mountedTab: DocTab | null = null;
 let sourceMode = false;
 let splitOpen = false;
 /** 每次激活意图的单调递增编号；新激活/新建/关闭或打开文档都会递增，作废尚未落地的旧等待任务 */
@@ -999,9 +1017,19 @@ initExternalSync({
   onExternalInvalidated: tab => { cache.delete(tab.id); },
   isLargeFile: tab => !!(tab as DocTab).largeFileMode,
   canReload: tab => !isClosingWindow && !(tab as DocTab).writing && (tab !== getActiveTab() || !isComposing()),
-  confirmDiscard: async () => (await showConfirmDialog({ title: '放弃当前修改？', message: '大文件不会自动备份。要保留修改，请取消并另存为新文件。', primaryText: '放弃修改并加载', cancelText: '取消', danger: true })) === 'primary',
+  confirmDiscard: async () => (await showConfirmDialog({ title: '放弃当前修改？', message: '加载磁盘版本会替换当前修改。当前稿是大文件时不会自动备份，要保留修改，请取消并另存为新文件。', primaryText: '放弃修改并加载', cancelText: '取消', danger: true })) === 'primary',
   showToast,
   saveActiveTab: () => saveActiveTab(false),
+  isDesktop: () => bridge.isTauri(),
+  hasPendingHtml: tab => hasPendingHtml(tab as DocTab),
+  isInteractionBlocked: ignoreDialogId => syncInteractionBlocked(ignoreDialogId),
+  isForegroundFocused: () => document.visibilityState === 'visible' && document.hasFocus(),
+  isTabMounted: tab => mountedTab === tab && activeTabId === tab.id,
+  getActivationSeq: () => activationSeq,
+  onAutoSaveUnblocked: tab => {
+    const target = tab as DocTab;
+    if (tabs.includes(target) && canAutoSave(target)) scheduleAuto(target);
+  },
 } satisfies ExternalSyncDeps);
 
 initFileTree({
@@ -1029,6 +1057,8 @@ initFileTree({
   releaseWatch,
   revealSearchHit: (term, line) => revealSearchHit(term, line, usesSource() ? getCurrentMarkdown() : getActiveTab()?.content ?? ''),
   onUserWorkspaceChange: () => { workspaceUserManaged = true; },
+  isInteractionBlocked: () => baseInteractionBlocked(),
+  onInteractionEnd: () => wakeDeferred(),
 } satisfies FileTreeDeps);
 
 initFindAndCmd({
@@ -2018,6 +2048,7 @@ function rememberTab(tab: DocTab) {
 }
 function clearView(keepOutlineScroll = false) {
   loadEpoch++;
+  mountedTab = null;
   clearJumpHighlights();
   invalidateHistoryDialog();
   lastSource = null;
@@ -2141,6 +2172,7 @@ function showActiveTab(tab: DocTab, scrollTop: number, preserve = false, sizeHin
   refreshExternalBanner();
   resetFindHits();
   queueLayoutRefresh();
+  mountedTab = tab;
 }
 type ActivateTabOpts = {
   skipSync?: boolean;
@@ -2251,6 +2283,9 @@ function activateTab(id: string, opts?: ActivateTabOpts): void {
     return showToast('文档加载失败，已保留原稿');
   }
   while (cache.size > 3) cache.delete(cache.keys().next().value!);
+  // 显式激活并成功挂载后复核该页（与首次打开完成的登记补查合并），并唤醒挂起动作
+  probeTabOnActivate(tab);
+  wakeDeferred();
   if (tab.path) {
     if (hasDecodingErrors(tab)) {
       showToast('原文件包含无法完整识别的字节，已暂停自动保存。建议另存为新文件。');
@@ -2388,7 +2423,7 @@ async function closeTab(id: string): Promise<void> {
   } finally {
     closingTab = null;
     if (tabs.includes(tab)) scheduleAuto(tab);
-    wakePendingExternalFiles();
+    wakeDeferred();
   }
   // 等 closingTab 在 finally 复位后再走退出收尾，避免被 prepareExit 的“请先完成当前操作”守卫拦下。
   if (exitAfterClose) await exitAfterLastTabClose();
@@ -2650,7 +2685,7 @@ function stopAuto(tab: DocTab) {
 function canAutoSave(tab: DocTab) {
   return !tab.largeFileMode && tab.dirty && !!tab.path && !tab.fileBusy && !tab.autoFailed && !tab.recoveredFromDraft
     && !tab.externalBlocked && !tab.externalChange && !tab.missingOnDisk && tab.encoding === 'utf8'
-    && !hasDecodingErrors(tab)
+    && !isExternalProbePending(tab) && !hasDecodingErrors(tab)
     && (!isTauri() || !!tab.diskFingerprint) && !wasSettingsLoadFailed() && settings.autoSave !== false
     && !(tab === getActiveTab() && (composing || blueEd.editor.view.composing))
     && !tabs.some(other => other !== tab && sameExternalPath(tab.path, other.path));
@@ -2736,8 +2771,10 @@ async function pauseFileChanges(affected: BaseTab[]) {
         if (tab === getActiveTab()) { blueEd.refreshImages(); syncSplitPane(); }
       }
       scheduleAuto(tab);
+      // 改名/删除期间登记过外部通知或聚焦待办：解除 fileBusy 后立刻按当前归属核实，核实一致再恢复自动保存
+      notifyExternalSaveSettled(tab);
     });
-    wakePendingExternalFiles();
+    wakeDeferred();
   };
   try {
     await Promise.all(targets.map(tab => tab.saveQueue));
@@ -2754,7 +2791,7 @@ async function pauseFileChanges(affected: BaseTab[]) {
 async function prepareExit(install?: () => Promise<void>, opts: { lastTabClosed?: boolean } = {}): Promise<void> {
   if (pendingExternalFiles.length || windowsTaking || externalDrainPromise) {
     showToast('正在打开文件，请稍后再关闭');
-    wakePendingExternalFiles();
+    wakeDeferred();
     return;
   }
   if (isClosingWindow || closingTab || fileChanges || !bootReady || composing || blueEd.editor.view.composing ||
@@ -2867,7 +2904,7 @@ async function prepareExit(install?: () => Promise<void>, opts: { lastTabClosed?
         // 恢复可接收后立刻补取一次：取消关闭或关闭失败期间刚到的文件不能被吞掉
         await takeWindowsOpenFiles();
       }
-      wakePendingExternalFiles();
+      wakeDeferred();
       // 退出被取消或窗口未能关闭：把被打断的旧会话后台恢复重新接上
       resumeBackgroundAfterCancelledExit();
     }
@@ -2907,7 +2944,12 @@ async function enqueueSave(tab: DocTab, trigger: SaveTrigger): Promise<boolean> 
   try {
     return await pending;
   } finally {
-    if (tab.saveQueue === pending) tab.saveQueue = undefined;
+    if (tab.saveQueue === pending) {
+      tab.saveQueue = undefined;
+      // 保存队列真正清空后按最新基准核实磁盘版本，并唤醒挂起动作
+      notifyExternalSaveSettled(tab);
+      wakeDeferred();
+    }
   }
 }
 
@@ -2926,6 +2968,8 @@ function flagSaveConflict(tab: DocTab, missing: boolean) {
   tab.externalChange = missing ? 'removed' : 'modified';
   refreshExternalBanner();
   renderTabBar();
+  // 保存返回冲突/缺失/超限时，等保存队列清空后再做一次指纹核实
+  if (isSyncDesktop()) requestVerifyAfterSave(tab);
 }
 
 async function saveTab(tab: DocTab, trigger: SaveTrigger): Promise<boolean> {
@@ -2952,7 +2996,13 @@ async function saveTab(tab: DocTab, trigger: SaveTrigger): Promise<boolean> {
         title: disk ? '确认覆盖磁盘上的文档？' : '原文件已移除',
         message: disk ? `「${tab.title}」的磁盘版本可能已变化，覆盖会替换磁盘上的内容。` : `要在原位置重新创建「${tab.title}」吗？`,
         primaryText: disk ? '覆盖保存' : '重新创建', secondaryText: '另存为', danger: !!disk,
-        onCompare: disk ? () => { activateTab(tab.id, { forExit: true }); void showExternalConflictDiff(); } : undefined,
+        onCompare: disk ? () => {
+          activateTab(tab.id, { forExit: true });
+          // 手动对比等原保存队列清空后再执行，不被自动对比去重挡住
+          const open = () => { void showExternalConflictDiff({ manual: true }); };
+          if (tab.saveQueue) void tab.saveQueue.then(open, open);
+          else open();
+        } : undefined,
       });
       if (choice === 'cancel') return false;
       // 用户考虑是否重建时，原文件可能已被其他程序恢复。
@@ -3054,10 +3104,29 @@ async function saveTab(tab: DocTab, trigger: SaveTrigger): Promise<boolean> {
   }
   tab.path = targetPath;
   tab.title = basename(targetPath);
-  if (tab.externalEventSeq === sequence) {
+  if (oldPath !== targetPath) {
+    // 另存为换路径：一并清掉标签上属于旧路径的提示与阻塞，重置本轮记录，再按新路径核对
     tab.externalChange = null;
     tab.externalBlocked = false;
     tab.missingOnDisk = false;
+    resetExternalSyncState(tab);
+    if (isSyncDesktop()) requestVerifyAfterSave(tab);
+  } else if (isSyncDesktop() && mode === 'manual') {
+    // 用户主动保存成功：明确解决外部冲突/忽略状态，解锁自动保存；期间若来了新通知仍需在队列清空后核实
+    tab.externalChange = null;
+    tab.externalBlocked = false;
+    tab.missingOnDisk = false;
+    resetExternalSyncState(tab);
+    if (tab.externalEventSeq !== sequence) noteSaveConflictPending(tab);
+  } else if (tab.externalEventSeq === sequence) {
+    tab.externalChange = null;
+    tab.externalBlocked = false;
+    tab.missingOnDisk = false;
+    // 明确成功解决冲突：重置这一轮的外部版本记录
+    resetExternalSyncState(tab);
+  } else {
+    // 写入途中到达了新的外部通知：即使本次写入成功，也先保留横幅与本地内容，等用户手动加载
+    if (isSyncDesktop()) noteSaveConflictPending(tab);
   }
   const composingNow = getActiveTab() === tab && isComposing();
   if (getActiveTab() === tab && !composingNow && tab.editRevision !== editRevision) syncActiveTabContent();
@@ -3088,7 +3157,11 @@ async function saveTab(tab: DocTab, trigger: SaveTrigger): Promise<boolean> {
     syncWorkspaceEmptyState();
     // 首次保存或另存为拿到真实路径后，按单文件规则临时切到「大纲」（不写偏好、不强行展开隐藏侧栏）
     if (oldPath !== targetPath) preferOutlineForSingleFile();
-  } else void refreshFileTree(targetPath);
+  } else {
+    // 保存成功后只排队静默重读父目录，不提前删掉父目录的展示快照，也不整树重绘：
+    // 这样既不会冲掉正在输入的新建/重命名框，也不会与子目录交错刷新时把有效目录树清空
+    requestSilentTreeRefresh([dirname(targetPath)]);
+  }
   if (trigger === 'save-as' || oldPath !== targetPath) onSessionChange();
   return !tab.dirty;
 }
@@ -3301,7 +3374,7 @@ function bindSplitPreviewLinks(): void {
 }
 
 // ---------- 源码模式与左右分屏 ----------
-function applyDiskVersion(raw: SyncTab, file: ReadFileResp, manual: boolean, before: string, scrollTop = 0) {
+function applyDiskVersion(raw: SyncTab, file: ReadFileResp, manual: boolean, before: string, scrollTop = 0, silent = false) {
   const tab = raw as DocTab, active = tab === getActiveTab();
   const old = { ...tab, content: before, scrollTop: active ? scrollTop : tab.scrollTop };
   const large = isLargeDocument(file.content, file.diskBytes);
@@ -3358,7 +3431,7 @@ function applyDiskVersion(raw: SyncTab, file: ReadFileResp, manual: boolean, bef
   clearTabDraft(tab);
   renderTabBar();
   if (active && (hasDecodingErrors(tab) || file.encoding !== 'utf8')) showToast('原文件编码需要保留，建议另存为新文件');
-  else if (active && !large && (manual || redraw)) showToast(manual ? '已加载磁盘最新版本' : `「${tab.title}」已在外部更新，已自动刷新`);
+  else if (active && !large && (manual || redraw) && !silent) showToast(manual ? '已加载磁盘最新版本' : `「${tab.title}」已在外部更新，已自动刷新`);
 }
 function enterLarge(tab: DocTab, text: string, src?: HTMLTextAreaElement, sizeHint?: number) {
   if (tab.largeFileMode) return;
@@ -3936,6 +4009,14 @@ function bindEvents(): void {
   bindHelpDialogEvents();
   bindExternalChangeBanner();
   bindFileTreeEvents();
+  // HTML 块提交或取消（点击「完成 / 取消」、Ctrl+Enter、Esc）后唤醒挂起的外部动作，下一拍再查避免抢在表单提交前
+  const wakeAfterRawHtml = (e: Event) => {
+    const target = e.target as HTMLElement | null;
+    if (!target?.closest?.('.raw-html-block')) return;
+    window.setTimeout(() => wakeDeferred(), 0);
+  };
+  document.addEventListener('click', wakeAfterRawHtml, true);
+  document.addEventListener('keydown', wakeAfterRawHtml, true);
   bindFindAndCmdEvents();
   bindSplitPreviewLinks();
   bindSettingsDialogEvents();
@@ -4148,7 +4229,7 @@ function bindEvents(): void {
           scheduleAuto(tab);
         } finally {
           // 组字结束后唤醒因输入法组字而暂缓的外部打开队列
-          wakePendingExternalFiles();
+          wakeDeferred();
         }
       };
       // textarea 的末次 input 可能晚于微任务，下一任务再切换视图。
@@ -4259,8 +4340,15 @@ function bindEvents(): void {
   const saveOnBlur = () => tabs.forEach(triggerAuto);
   window.addEventListener('blur', saveOnBlur);
   document.addEventListener('visibilitychange', () => {
-    if (document.hidden) saveOnBlur();
-    else checkDiagramDate();
+    if (document.hidden) {
+      saveOnBlur();
+      pauseWindowRecheckForHidden();
+    } else {
+      checkDiagramDate();
+      if (isSyncDesktop()) refreshReferencedWatches();
+      wakeDeferred();
+      scheduleWindowRecheck();
+    }
   });
   // 浏览器预览仍保留关闭提示，桌面端由窗口关闭请求统一处理。
   window.addEventListener('beforeunload', (e) => {
@@ -4838,6 +4926,111 @@ function startBackgroundRestore(
   });
 }
 
+/** 是否在真实桌面容器内：测试可通过 spy bridge.isTauri 模拟 */
+function isSyncDesktop(): boolean {
+  return bridge.isTauri();
+}
+
+/** 是否有打开的模态框；传入 ignoreDialogId 时只豁免该对话框本身（例如对比框内主动点加载） */
+function hasBlockingDialog(ignoreDialogId?: string): boolean {
+  for (const dlg of document.querySelectorAll<HTMLDialogElement>('dialog[open]')) {
+    if (!ignoreDialogId || dlg.id !== ignoreDialogId) return true;
+  }
+  return false;
+}
+
+/** 主控侧的全局阻塞状态（不含文件树自身的交互占用），文件树和外部同步共同复用 */
+function baseInteractionBlocked(ignoreDialogId?: string): boolean {
+  return !bootReady || isClosingWindow || !!closingTab || fileChanges > 0 || restoringDrafts || nativePickerOpen > 0
+    || isComposing() || composing || hasBlockingDialog(ignoreDialogId)
+    || pendingExternalFiles.length > 0 || !!externalDrainPromise || windowsTaking;
+}
+
+/** 桌面端指纹核对与自动冲突处理需要避开的阻塞状态；目录树本地交互也计入其中 */
+function syncInteractionBlocked(ignoreDialogId?: string): boolean {
+  return baseInteractionBlocked(ignoreDialogId) || isTreeLocalBusy();
+}
+
+const FOCUS_COALESCE_MS = 100;
+const FOCUS_MIN_INTERVAL_MS = 750;
+let focusTriggerTimer = 0;
+let focusLastStartedAt = -Infinity;
+let windowRecheckPending = false;
+let syncSubscriptionsDisposed = false;
+
+function cancelWindowRecheck(): void {
+  if (focusTriggerTimer) {
+    window.clearTimeout(focusTriggerTimer);
+    focusTriggerTimer = 0;
+  }
+}
+
+/** 隐藏窗口时取消尚未触发的检查并留下待查标记 */
+function pauseWindowRecheckForHidden(): void {
+  if (!isSyncDesktop() || syncSubscriptionsDisposed) return;
+  cancelWindowRecheck();
+  windowRecheckPending = true;
+}
+
+function windowRecheckReady(): boolean {
+  return bootReady && !isClosingWindow && nativePickerOpen === 0 && pendingExternalFiles.length === 0
+    && !externalDrainPromise && !windowsTaking && document.visibilityState !== 'hidden';
+}
+
+/** 窗口回到前台或重新可见：同一轮提示合并 100 ms，两次启动至少间隔 750 ms，冷却期内的提示在末尾补一次 */
+function scheduleWindowRecheck(): void {
+  if (!isSyncDesktop() || syncSubscriptionsDisposed) return;
+  if (document.visibilityState === 'hidden') {
+    pauseWindowRecheckForHidden();
+    return;
+  }
+  windowRecheckPending = true;
+  if (focusTriggerTimer) return;
+  const now = performance.now();
+  const wait = Math.max(FOCUS_COALESCE_MS, focusLastStartedAt + FOCUS_MIN_INTERVAL_MS - now);
+  focusTriggerTimer = window.setTimeout(() => {
+    focusTriggerTimer = 0;
+    if (syncSubscriptionsDisposed) return;
+    if (document.visibilityState === 'hidden' || !windowRecheckReady()) {
+      windowRecheckPending = true;
+      return;
+    }
+    focusLastStartedAt = performance.now();
+    void runWindowRecheck();
+  }, wait);
+}
+
+/** 先启动活动文档核对，再独立静默重读可见目录树；没有工作区时绝不调用 listDir */
+async function runWindowRecheck(): Promise<void> {
+  if (!isSyncDesktop() || syncSubscriptionsDisposed) return;
+  if (document.visibilityState === 'hidden' || !windowRecheckReady()) {
+    windowRecheckPending = true;
+    return;
+  }
+  windowRecheckPending = false;
+  const docCheck = checkActiveOnFocus().catch(() => {});
+  if (hasWorkspaceDir()) {
+    requestSilentTreeRefresh();
+    retryWatchedDirsSync();
+  }
+  await docCheck;
+}
+
+/** 一次性恢复函数：依次照顾用户主动打开的外部文件、挂起的目录树刷新、外部同步动作与窗口回到前台的核对 */
+function wakeDeferred(): void {
+  wakePendingExternalFiles();
+  flushDeferredTreeRefresh();
+  wakeExternalSyncActions();
+  flushWindowRecheckPending();
+}
+
+function flushWindowRecheckPending(): void {
+  if (!windowRecheckPending || !isSyncDesktop() || syncSubscriptionsDisposed) return;
+  if (focusTriggerTimer || document.visibilityState === 'hidden') return;
+  if (!windowRecheckReady()) return;
+  scheduleWindowRecheck();
+}
+
 /** 外部打开的暂时性阻塞状态（不含 bootReady，冷启动循环也可复用）：此时保留队首暂停排空 */
 function externalOpenInterrupted(): boolean {
   return isClosingWindow || !!closingTab || fileChanges > 0 || isComposing() || restoringDrafts || nativePickerOpen > 0
@@ -4914,7 +5107,7 @@ function takeWindowsOpenFiles(): Promise<void> {
         retryBudget = WINDOWS_TAKE_RETRY_LIMIT;
         if (Array.isArray(paths) && paths.length) {
           pendingExternalFiles.push(...paths);
-          if (bootReady) wakePendingExternalFiles();
+          if (bootReady) wakeDeferred();
         }
         // 取回的路径已同步放进前端队列后才清除取件标记；期间到达的提醒由 takeAgain 合并补取
         if (!windowsTakeAgain) break;
@@ -4923,6 +5116,13 @@ function takeWindowsOpenFiles(): Promise<void> {
       windowsTaking = false;
       windowsTakePromise = null;
       if (!pendingExternalFiles.length && !externalDrainPromise) settleDeferredBlankTab();
+      if (pendingExternalFiles.length || externalDrainPromise) {
+        // 外部打开优先：先排空/推进外部文件队列，结束后由队列收尾再接力聚焦核对
+        if (bootReady) wakeDeferred();
+      } else {
+        // 取件结束（空结果或拒绝）后，接力执行因 windowsTaking 被暂缓的聚焦核对
+        flushWindowRecheckPending();
+      }
     }
   })();
   windowsTakePromise = run;
@@ -4961,6 +5161,8 @@ function drainPendingExternalFiles(): Promise<void> {
       externalDrainPromise = null;
       if (!stalled && !externalQueueBlocked() && pendingExternalFiles.length) void drainPendingExternalFiles();
       else if (!stalled) settleDeferredBlankTab();
+      wakeExternalSyncActions();
+      flushWindowRecheckPending();
     }
   })();
   externalDrainPromise = run;
@@ -4974,7 +5176,7 @@ async function withNativePicker<T>(open: () => Promise<T>): Promise<T> {
     return await open();
   } finally {
     nativePickerOpen = Math.max(0, nativePickerOpen - 1);
-    wakePendingExternalFiles();
+    wakeDeferred();
   }
 }
 
@@ -5024,6 +5226,7 @@ async function startStartupWithFiles(startupFiles: string[]): Promise<boolean> {
     if (settingRevision || shouldSaveAfterRestore(results, externalOpened)) onSessionChange();
     showRestoreNotes(results);
     void drainPendingExternalFiles();
+    wakeDeferred();
     return false;
   }
   // 立即放行启动：用户可马上阅读编辑；会话保存器保持暂停直到后台恢复结束，避免残缺标签覆盖原会话
@@ -5031,6 +5234,7 @@ async function startStartupWithFiles(startupFiles: string[]): Promise<boolean> {
   startBackgroundRestore(previous, results, externalOpened, outcomes);
   // 放行时循环排空启动弹窗/等帧期间积压的外部打开事件，切 bootReady 前后到达的都不会丢单
   void drainPendingExternalFiles();
+  wakeDeferred();
   return true;
 }
 
@@ -5088,6 +5292,7 @@ async function restoreStartup(startupFiles: string[]): Promise<boolean> {
   if (settingRevision || shouldSaveAfterRestore(results, !!external)) onSessionChange();
   // 放行时把激活等待期间到达的外部打开事件接着消费掉
   void drainPendingExternalFiles();
+  wakeDeferred();
   return false;
 }
 
@@ -5099,7 +5304,7 @@ async function recoverDrafts(): Promise<void> {
     await recoverDraftsInner();
   } finally {
     restoringDrafts = false;
-    wakePendingExternalFiles();
+    wakeDeferred();
   }
 }
 
@@ -5244,17 +5449,19 @@ async function bootstrap(): Promise<void> {
     }
     // 启动尚未放行时积压在统一队列里，由放行循环排空；运行期由串行队列按到达顺序逐条打开
     pendingExternalFiles.push(...paths);
-    if (bootReady) wakePendingExternalFiles();
+    if (bootReady) wakeDeferred();
   });
   await bridge.onMenuAction(runMenuAction);
   applyPlatformClasses();
   bindEvents();
-  // 弹窗关闭（close 不冒泡，用捕获阶段）后接力被暂缓的外部打开队列
-  document.addEventListener('close', () => wakePendingExternalFiles(), true);
-  // 窗口重新获得焦点：兜底补取可能丢失提醒的 Windows 待打开文件，同时接力被暂缓的队列
+  // 弹窗关闭（close 不冒泡，用捕获阶段）后接力被暂缓的外部打开队列与外部同步动作
+  document.addEventListener('close', () => wakeDeferred(), true);
+  // 窗口重新获得焦点：兜底补取可能丢失提醒的 Windows 待打开文件，补订仍有引用的文件监听，同时接力被暂缓的队列与回到前台核对
   window.addEventListener('focus', () => {
     if (isWindowsDesktop()) void takeWindowsOpenFiles();
-    wakePendingExternalFiles();
+    if (isSyncDesktop()) refreshReferencedWatches();
+    wakeDeferred();
+    scheduleWindowRecheck();
   });
 
   // macOS 上用系统习惯的 ⌘K 展示命令面板快捷键
@@ -5329,7 +5536,50 @@ async function bootstrap(): Promise<void> {
     dockLayoutReady = true;
     syncOutlineDock();
   }
-  await bridge.onExternalFileChanged((ev) => void handleExternalFileChange(ev));
+  // 文件事件：桌面端先走指纹核实再决定是否处理，非桌面直接沿用旧三字段事件入口。
+  // 单文件订阅失败仍让启动失败（保持原有语义）；目录订阅失败单独吸收，不影响启动。
+  let stopFileEvents = () => {};
+  let stopDirEvents = () => {};
+  let lateDirUnlisten: (() => void) | null = null;
+  // 真正销毁页面时才释放订阅并清一次性定时器；可取消的关窗请求里绝不拆监听
+  const disposeSyncSubscriptions = () => {
+    if (syncSubscriptionsDisposed) return;
+    syncSubscriptionsDisposed = true;
+    cancelWindowRecheck();
+    disposeFileTree();
+    stopFileEvents();
+    stopDirEvents();
+  };
+  // 销毁清理监听必须早于首个订阅等待：等待期间页面销毁时，迟到的取消函数要立刻执行并中止后续初始化
+  window.addEventListener('pagehide', (event) => {
+    if (!event.persisted) disposeSyncSubscriptions();
+  });
+  if (syncSubscriptionsDisposed) return;
+  const dirSubscription = bridge.onWorkspaceDirsChanged((ev) => {
+    if (syncSubscriptionsDisposed) return;
+    const root = getWorkspaceDir();
+    if (!root || !ev || typeof ev.root !== 'string' || !isSamePath(ev.root, root)) return;
+    const dirs = Array.isArray(ev.dirs) ? ev.dirs.filter((p): p is string => typeof p === 'string') : [];
+    if (!dirs.length) return;
+    requestSilentTreeRefresh(dirs);
+  });
+  void dirSubscription.then(fn => {
+    if (syncSubscriptionsDisposed) {
+      try { fn(); } catch { /* 已销毁 */ }
+    } else {
+      lateDirUnlisten = fn;
+      stopDirEvents = () => {
+        try { lateDirUnlisten?.(); } catch { /* 已释放 */ }
+        lateDirUnlisten = null;
+      };
+    }
+  }).catch(() => { /* 新增目录订阅失败单独吸收，不影响启动 */ });
+  const fileUnlisten = await bridge.onExternalFileChanged((ev) => void onDesktopFileEvent(ev));
+  if (syncSubscriptionsDisposed) {
+    try { fileUnlisten(); } catch { /* 已销毁 */ }
+    return;
+  }
+  stopFileEvents = () => { try { fileUnlisten(); } catch { /* 已释放 */ } };
   const backgroundRestores = await restoreStartup(startupFiles);
   // 真实状态已应用：先刷新首帧防闪缓存并撤下启动标记，再在同一轮完成停靠布局，避免防闪样式与沉浸布局叠加造成首帧跳动。
   syncBootCache();
@@ -5405,6 +5655,8 @@ async function bootstrap(): Promise<void> {
       return { ms: Math.round((performance.now() - t0) * 10) / 10, bytes: out.length };
     },
   };
+  // 启动全部就绪：补跑启动期间挂起的窗口核对与外部同步动作
+  wakeDeferred();
 }
 
 void bootstrap().catch((err) => {

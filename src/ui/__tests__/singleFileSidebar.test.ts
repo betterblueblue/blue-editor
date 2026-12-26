@@ -124,7 +124,11 @@ async function boot(opts: BootOptions = {}) {
     closeRequestHandler = cb;
     return () => {};
   });
-  vi.spyOn(bridge, 'onExternalFileChanged').mockResolvedValue(() => {});
+  let externalFileHandler: ((ev: { path: string; kind: 'modified' | 'removed'; timestamp: number }) => void) | null = null;
+  vi.spyOn(bridge, 'onExternalFileChanged').mockImplementation(async cb => {
+    externalFileHandler = cb;
+    return () => {};
+  });
   vi.spyOn(bridge, 'onOpenFiles').mockResolvedValue(() => {});
   const saveSession = vi.spyOn(bridge, 'sessionSave').mockResolvedValue(true);
   vi.spyOn(bridge, 'windowsTakeOpenFiles').mockResolvedValue([]);
@@ -170,6 +174,7 @@ async function boot(opts: BootOptions = {}) {
     app, bridge, prefs, saveSettings, saveSession, draftList, draftSave, readTextFile, listDir,
     writeTextFile, historySnap, windowDestroy, pickFolder, pickOpenFile, pickSaveFile, searchWorkspace,
     createFile, createDir, requestClose, setLayout,
+    externalFile: (ev: { path: string; kind: 'modified' | 'removed'; timestamp: number }) => externalFileHandler?.(ev),
   };
 }
 
@@ -1989,5 +1994,175 @@ describe('ResizeObserver 布局刷新脱离微任务防循环', () => {
     // 已排队的观察者定时器已被合并取消，宏任务过后不白刷第二次
     await settle(10);
     expect(wsReads).toBe(1);
+  });
+});
+
+describe('v1.12.0 目录树静默刷新与目录监听', () => {
+  it('保存成功只静默刷新父目录，不冲掉正在输入的新建框；取消后补刷一次', async () => {
+    const booted = await boot({ tauri: true, settings: { sidebarPane: 'files' } });
+    const rootFiles = [{ name: 'a.md', path: '/ws/a.md' }];
+    booted.listDir.mockImplementation(async dir => ({
+      path: dir, dirs: [], files: dir === '/ws' ? rootFiles.map(item => ({ ...item })) : [],
+    }));
+    booted.pickFolder.mockResolvedValue('/ws');
+    el('btn-open-folder').click();
+    await vi.waitFor(() => expect(el('file-tree').textContent).toContain('a.md'));
+
+    // 打开 a.md 并做修改
+    el('file-tree').querySelector<HTMLElement>('li[data-path="/ws/a.md"]')!.click();
+    await vi.waitFor(() => expect(document.querySelector('.tab-item.active .tab-title')?.textContent).toBe('a.md'));
+    el('btn-source').click();
+    const src = el<HTMLTextAreaElement>('source-editor');
+    src.value = '# 改过的新内容';
+    src.dispatchEvent(new Event('input'));
+
+    // 在根目录打开新建输入框并输入未提交的名字
+    el('btn-new-file').click();
+    await vi.waitFor(() => expect(el('file-tree').querySelector('.tree-inline-input')).toBeTruthy());
+    const input = el('file-tree').querySelector<HTMLInputElement>('.tree-inline-input')!;
+    input.value = '还没提交.md';
+    input.setSelectionRange(2, 4);
+    booted.listDir.mockClear();
+
+    // 保存成功：只请求静默刷新父目录，不替换整棵树，输入框对象、值、光标、焦点都在
+    window.dispatchEvent(new KeyboardEvent('keydown', { key: 's', ctrlKey: true }));
+    await settle(40);
+    expect(booted.writeTextFile).toHaveBeenCalledTimes(1);
+    expect(booted.listDir).not.toHaveBeenCalled();
+    expect(el('file-tree').querySelector('.tree-inline-input')).toBe(input);
+    expect(input.isConnected).toBe(true);
+    expect(input.value).toBe('还没提交.md');
+    expect(input.selectionStart).toBe(2);
+    expect(input.selectionEnd).toBe(4);
+    expect(document.activeElement).toBe(input);
+
+    // 外部在同一目录新增文件后取消新建：结束保护后只补刷一次
+    rootFiles.push({ name: '外部新增.md', path: '/ws/外部新增.md' });
+    input.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true }));
+    await vi.waitFor(() => expect(el('file-tree').textContent).toContain('外部新增.md'));
+    await settle(20);
+    expect(booted.listDir.mock.calls.filter(call => call[0] === '/ws')).toHaveLength(1);
+    expect(el('file-tree').querySelector('.tree-inline-input')).toBeNull();
+  });
+
+  it('关闭文件夹立即排入空目录集合，慢注册仍在等待也最终发送且不并发', async () => {
+    const booted = await boot({ tauri: true, settings: { sidebarPane: 'files' } });
+    const runtime = await import('../../services/bridge');
+    const syncDirs = vi.spyOn(runtime.bridge, 'syncWatchedDirs').mockResolvedValue({ watched: [], failed: [] });
+    let releaseFirst!: (value: { watched: string[]; failed: string[] }) => void;
+    syncDirs.mockImplementationOnce(() => new Promise(resolve => { releaseFirst = resolve; }));
+    booted.listDir.mockImplementation(async dir => ({
+      path: dir, dirs: dir === '/ws' ? [{ name: 'sub', path: '/ws/sub' }] : [],
+      files: dir === '/ws' ? [{ name: 'a.md', path: '/ws/a.md' }] : [],
+    }));
+    booted.pickFolder.mockResolvedValue('/ws');
+    el('btn-open-folder').click();
+    await vi.waitFor(() => expect(el('file-tree').textContent).toContain('a.md'));
+    // 首次同步只含根目录，且这次注册一直没返回
+    await vi.waitFor(() => expect(syncDirs).toHaveBeenCalled());
+    expect(syncDirs.mock.calls[0]).toEqual(['/ws', ['/ws']]);
+    // 注册仍在等待时展开子目录：新目标只留在手里，不并发发出
+    el('file-tree').querySelector<HTMLElement>('[data-kind="dir"]')!.click();
+    await vi.waitFor(() => expect(el('file-tree').textContent).toContain('sub'));
+    await settle(150);
+    expect(syncDirs).toHaveBeenCalledTimes(1);
+    // 还没发出去就关闭文件夹：只保留最新目标（空集合），等前一个返回后再发送，不能并发也不能丢
+    el('btn-close-folder').click();
+    await settle(20);
+    expect(syncDirs).toHaveBeenCalledTimes(1);
+    releaseFirst({ watched: ['/ws'], failed: [] });
+    await vi.waitFor(() => expect(syncDirs).toHaveBeenCalledTimes(2));
+    expect(syncDirs.mock.calls[1]).toEqual([null, []]);
+    expect(el('workspace-dir').textContent).toBe('未打开文件夹');
+  });
+});
+
+describe('v1.12.0 修复回归：文件操作结束后的外部核对', () => {
+  it('H5 改名失败解除 fileBusy 后按原路径消费待核对通知，核实一致后恢复自动保存', async () => {
+    const booted = await boot({ tauri: true, settings: { sidebarPane: 'files', autoSave: true } });
+    const rootFiles = [{ name: 'a.md', path: '/ws/a.md' }];
+    booted.listDir.mockImplementation(async dir => ({
+      path: dir, dirs: [], files: dir === '/ws' ? rootFiles.map(item => ({ ...item })) : [],
+    }));
+    booted.pickFolder.mockResolvedValue('/ws');
+    el('btn-open-folder').click();
+    await vi.waitFor(() => expect(el('file-tree').textContent).toContain('a.md'));
+    el('file-tree').querySelector<HTMLElement>('li[data-path="/ws/a.md"]')!.click();
+    await vi.waitFor(() => expect(document.querySelector('.tab-item.active .tab-title')?.textContent).toBe('a.md'));
+    el('btn-source').click();
+    const src = el<HTMLTextAreaElement>('source-editor');
+    src.value = '本地新稿';
+    src.dispatchEvent(new Event('input'));
+    // 右键菜单开始重命名
+    el('file-tree').querySelector<HTMLElement>('li[data-path="/ws/a.md"]')!
+      .dispatchEvent(new MouseEvent('contextmenu', { bubbles: true, clientX: 10, clientY: 10 }));
+    el('tree-context-menu').querySelector<HTMLButtonElement>('[data-tree-act="rename"]')!.click();
+    const input = el('file-tree').querySelector<HTMLInputElement>('.tree-inline-input')!;
+    expect(input).toBeTruthy();
+    input.value = 'b.md';
+    // 改名请求挂起，期间收到原路径的外部通知
+    let rejectRename!: (err: unknown) => void;
+    const renameSpy = vi.spyOn(booted.bridge, 'renameItem').mockImplementationOnce(
+      () => new Promise((_resolve, reject) => { rejectRename = reject; }),
+    );
+    input.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', bubbles: true }));
+    await vi.waitFor(() => expect(renameSpy).toHaveBeenCalledTimes(1));
+    const stat = vi.spyOn(booted.bridge, 'statFileFingerprint').mockResolvedValue(null);
+    booted.externalFile({ path: '/ws/a.md', kind: 'modified', timestamp: 1 });
+    await settle(40);
+    expect(stat).not.toHaveBeenCalled();
+    // 改名失败恢复原路径并解除 fileBusy：立刻消费待核对通知，指纹一致后恢复自动保存
+    stat.mockResolvedValue({ exists: true, fingerprint: 'fp:/ws/a.md', diskBytes: 20, tooLarge: false });
+    rejectRename(new Error('磁盘只读'));
+    await vi.waitFor(() => expect(stat).toHaveBeenCalledWith('/ws/a.md'));
+    await settle(40);
+    expect(el('toast').textContent).toContain('重命名失败');
+    expect(el('external-change-banner').classList.contains('hidden')).toBe(true);
+    expect(booted.writeTextFile).not.toHaveBeenCalled();
+    window.dispatchEvent(new Event('blur'));
+    await vi.waitFor(() => expect(booted.writeTextFile).toHaveBeenCalledTimes(1));
+    const [, content, , opts] = booted.writeTextFile.mock.calls[0];
+    expect(content).toBe('本地新稿');
+    expect(opts?.saveMode).toBe('auto');
+    // 等字数统计的延迟刷新跑完，避免测试结束拆 DOM 后定时器报错
+    await settle(260);
+  });
+
+  it('H5 取消重命名后统一唤醒入口补弹被输入框挡住的外部对比，正文不被覆盖', async () => {
+    const booted = await boot({ tauri: true, settings: { sidebarPane: 'files' } });
+    vi.spyOn(document, 'hasFocus').mockReturnValue(true);
+    booted.listDir.mockImplementation(async dir => ({
+      path: dir, dirs: [], files: dir === '/ws' ? [{ name: 'a.md', path: '/ws/a.md' }] : [],
+    }));
+    booted.pickFolder.mockResolvedValue('/ws');
+    el('btn-open-folder').click();
+    await vi.waitFor(() => expect(el('file-tree').textContent).toContain('a.md'));
+    el('file-tree').querySelector<HTMLElement>('li[data-path="/ws/a.md"]')!.click();
+    await vi.waitFor(() => expect(document.querySelector('.tab-item.active .tab-title')?.textContent).toBe('a.md'));
+    el('btn-source').click();
+    const src = el<HTMLTextAreaElement>('source-editor');
+    src.value = '本地新稿';
+    src.dispatchEvent(new Event('input'));
+    el('file-tree').querySelector<HTMLElement>('li[data-path="/ws/a.md"]')!
+      .dispatchEvent(new MouseEvent('contextmenu', { bubbles: true, clientX: 10, clientY: 10 }));
+    el('tree-context-menu').querySelector<HTMLButtonElement>('[data-tree-act="rename"]')!.click();
+    const input = el('file-tree').querySelector<HTMLInputElement>('.tree-inline-input')!;
+    expect(input).toBeTruthy();
+    const stat = vi.spyOn(booted.bridge, 'statFileFingerprint').mockResolvedValue({
+      exists: true, fingerprint: 'b', diskBytes: 20, tooLarge: false,
+    });
+    booted.readTextFile.mockResolvedValue(readFile('/ws/a.md', '磁盘 B\n', { fingerprint: 'b' }));
+    booted.externalFile({ path: '/ws/a.md', kind: 'modified', timestamp: 1 });
+    await settle(60);
+    expect(stat).toHaveBeenCalledWith('/ws/a.md');
+    // 内联输入框占用目录树交互时先不自动弹
+    expect((el('conflict-dialog') as HTMLDialogElement).open).toBe(false);
+    // Esc 取消重命名：统一唤醒入口补弹对比
+    input.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true }));
+    await vi.waitFor(() => expect((el('conflict-dialog') as HTMLDialogElement).open).toBe(true));
+    expect(el('conflict-diff').textContent).toContain('磁盘 B');
+    expect(src.value).toBe('本地新稿');
+    expect(booted.writeTextFile).not.toHaveBeenCalled();
+    await settle(260);
   });
 });

@@ -39,6 +39,27 @@ export interface ExternalFileChangeEvent {
   timestamp: number;
 }
 
+/** sync_watched_dirs 的返回：本次实际生效与暂时失败的目录显示路径 */
+export interface WatchDirsResp {
+  watched: string[];
+  failed: string[];
+}
+
+/** workspace-dirs-changed 事件的载荷：当前有效订阅的根与目录，timestamp 只供记录 */
+export interface WorkspaceDirsChangedEvent {
+  root: string;
+  dirs: string[];
+  timestamp: number;
+}
+
+/** stat_file_fingerprint 的返回：四个键始终存在，tooLarge 时不读取正文 */
+export interface FileFingerprintResp {
+  exists: boolean;
+  fingerprint: string | null;
+  diskBytes: number;
+  tooLarge: boolean;
+}
+
 export interface DirEntryItem {
   name: string;
   path: string;
@@ -366,6 +387,43 @@ export const bridge = {
   ): Promise<() => void> {
     if (!isTauri()) return () => {};
     return listen<ExternalFileChangeEvent>('file-external-changed', (ev) => cb(ev.payload));
+  },
+
+  /** 桌面端把完整的目录监听目标交给后端（只增删差集）；浏览器模式不调用 IPC，直接返回空集合 */
+  async syncWatchedDirs(root: string | null, dirs: string[]): Promise<WatchDirsResp> {
+    if (!isTauri()) return { watched: [], failed: [] };
+    const resp = await invoke<WatchDirsResp>('sync_watched_dirs', { root, dirs });
+    const watched = Array.isArray(resp?.watched) ? resp.watched.filter((p): p is string => typeof p === 'string') : [];
+    const failed = Array.isArray(resp?.failed) ? resp.failed.filter((p): p is string => typeof p === 'string') : [];
+    return { watched, failed };
+  },
+
+  /** 订阅目录结构变化事件；后端每批发一次，收件方仍需核对当前工作区和可见路径 */
+  async onWorkspaceDirsChanged(
+    cb: (ev: WorkspaceDirsChangedEvent) => void
+  ): Promise<() => void> {
+    if (!isTauri()) return () => {};
+    return listen<WorkspaceDirsChangedEvent>('workspace-dirs-changed', (ev) => cb(ev.payload));
+  },
+
+  /**
+   * 只读核对磁盘文件的存在性、原始字节指纹和大小，不读取正文、不碰草稿和历史。
+   * 浏览器模式没有本机磁盘能力，返回 null；null、字段缺失或异常绝不能被当作删除。
+   */
+  async statFileFingerprint(path: string): Promise<FileFingerprintResp | null> {
+    if (!isTauri()) return null;
+    const resp = await invoke<FileFingerprintResp>('stat_file_fingerprint', { path });
+    if (!resp || typeof resp !== 'object') return null;
+    const { exists, fingerprint, diskBytes, tooLarge } = resp;
+    if (typeof exists !== 'boolean' || typeof tooLarge !== 'boolean' || typeof diskBytes !== 'number') return null;
+    if (!Number.isFinite(diskBytes) || diskBytes < 0) return null;
+    if (fingerprint !== null && typeof fingerprint !== 'string') return null;
+    if (fingerprint !== null && !/^[0-9a-f]{40}$/.test(fingerprint)) return null;
+    // 文件缺失：绝不能带指纹或超限标记；文件存在：超限时不给指纹，未超限时指纹必填；两者不可同时成立
+    if (!exists && (fingerprint !== null || tooLarge)) return null;
+    if (exists && tooLarge && fingerprint !== null) return null;
+    if (exists && !tooLarge && typeof fingerprint !== 'string') return null;
+    return { exists, fingerprint, diskBytes, tooLarge };
   },
 
   async writeBinaryFile(path: string, bytes: Uint8Array): Promise<void> {

@@ -173,8 +173,39 @@ pub fn path_sha1(s: &str) -> String {
     }
 }
 
+/// 把 SHA-1 摘要原始字节转成 40 位小写十六进制，供整段计算和分块流式计算共用。
+pub fn sha1_hex(digest: impl AsRef<[u8]>) -> String {
+    use std::fmt::Write as _;
+    let bytes = digest.as_ref();
+    let mut out = String::with_capacity(bytes.len() * 2);
+    for byte in bytes {
+        let _ = write!(out, "{byte:02x}");
+    }
+    out
+}
+
 pub fn file_fingerprint(bytes: &[u8]) -> String {
-    format!("{:x}", Sha1::digest(bytes))
+    sha1_hex(Sha1::digest(bytes))
+}
+
+/// 目录列表与目录树都不展示的隐藏项或体积很大的依赖目录。
+pub fn is_hidden_or_heavy_name(name: &str) -> bool {
+    name.starts_with('.') || name == "node_modules" || name == "target" || name == "dist"
+}
+
+/// 文档专用图片目录（以 `.assets` 结尾）。
+pub fn is_assets_dir_name(name: &str) -> bool {
+    name.ends_with(".assets")
+}
+
+/// 目录树整支跳过的目录名：点开头、node_modules、target、dist 或 `.assets` 结尾。
+pub fn is_excluded_tree_segment(name: &str) -> bool {
+    is_hidden_or_heavy_name(name) || is_assets_dir_name(name)
+}
+
+/// 应用自己保存正文时产生的临时文件与旧版备份名，不能作为树条目或文档事件发给前端。
+pub fn is_blue_temp_name(name: &str) -> bool {
+    name.starts_with(".blue-") && (name.ends_with(".tmp") || name.ends_with(".bak"))
 }
 
 pub fn validate_shared_asset_dir_name(raw: Option<&str>) -> Result<String, String> {
@@ -840,6 +871,23 @@ pub fn get_startup_files(state: tauri::State<'_, OpenedFilesState>) -> Vec<Strin
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn sha1_hex_matches_standard_fingerprint_and_filters_tree_noise() {
+        assert_eq!(sha1_hex(Sha1::digest(b"")), "da39a3ee5e6b4b0d3255bfef95601890afd80709");
+        assert_eq!(file_fingerprint(b"abc"), "a9993e364706816aba3e25717850c26c9cd0d89d");
+        for name in [".git", ".cache", ".notes.md", "node_modules", "target", "dist", "图.assets", ".assets"] {
+            assert!(is_excluded_tree_segment(name), "{name}");
+        }
+        for name in ["notes", "assets", "target-notes", "dist2", "my.assets.bak", "Node_Modules"] {
+            assert!(!is_excluded_tree_segment(name), "{name}");
+        }
+        assert!(!is_excluded_tree_segment("target-notes"));
+        assert!(is_blue_temp_name(".blue-1-2-3.tmp"));
+        assert!(is_blue_temp_name(".blue-9-9-9.bak"));
+        assert!(!is_blue_temp_name(".blue-notes.md"));
+        assert!(!is_blue_temp_name("notes.md"));
+    }
 
     #[test]
     fn small_only_stops_at_the_protection_boundary() {

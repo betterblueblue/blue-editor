@@ -3394,6 +3394,15 @@ mod tests {
             }
         }
 
+        fn wait_initial_tree_recheck(&self, path: &str) {
+            assert!(
+                wait_until(Duration::from_secs(3), || {
+                    self.take_dirs().iter().any(|e| e.dirs.iter().any(|d| d == path))
+                }),
+                "未收到订阅后的目录补查：{path}"
+            );
+        }
+
         fn wait_files(&self, count: usize, timeout: Duration) -> Vec<ExternalFileChangedEvent> {
             let deadline = Instant::now() + timeout;
             loop {
@@ -3726,6 +3735,16 @@ mod tests {
         let ctrl = FakeControl::new();
         let state = FileWatcherState::with_factory(ctrl.factory());
         (state, ctrl)
+    }
+
+    // 在首次订阅前暂停分发，避免后台线程提前消费测试要检查的待办。释放锁后恢复分发。
+    fn pause_dispatcher(state: &FileWatcherState) -> Arc<Mutex<()>> {
+        let gate = Arc::new(Mutex::new(()));
+        let worker = gate.clone();
+        state.set_wait_gate(Some(Arc::new(move || {
+            drop(worker.lock().unwrap_or_else(|e| e.into_inner()));
+        })));
+        gate
     }
 
     #[cfg(windows)]
@@ -4089,6 +4108,8 @@ mod tests {
         assert!(make_dir_link(&alias, docs));
         let (st, _) = fake_state();
         let sink = TestSink::new();
+        let gate = pause_dispatcher(&st);
+        let paused = gate.lock().unwrap();
         st.watch_impl(old.to_str().unwrap(), sink.clone()).unwrap();
         st.watch_impl(linked.to_str().unwrap(), sink.clone()).unwrap();
         let doc = reg_id_of(&st.shared, old.to_str().unwrap());
@@ -4107,6 +4128,7 @@ mod tests {
             assert!(sh.missing_pending.contains_key(&doc));
         }
         fs::write(&old, "restored").unwrap();
+        drop(paused);
         assert!(wait_until(Duration::from_secs(2), || sink.files().iter()
             .any(|e| e.path == old.to_str().unwrap() && e.kind == "modified")));
         assert!(!sink.files().iter().any(|e| e.path == old.to_str().unwrap() && e.kind == "removed"));
@@ -4126,6 +4148,8 @@ mod tests {
         let display = link.to_str().unwrap();
         let (st, ctrl) = fake_state();
         let sink: Arc<dyn EventSink> = TestSink::new();
+        let gate = pause_dispatcher(&st);
+        let paused = gate.lock().unwrap();
         let mut reg = resolve_file_registration(display).unwrap();
         let storage = resolve_existing_dir(a.parent().unwrap()).unwrap();
         for name in ["a.txt", "b.txt"] {
@@ -4142,6 +4166,7 @@ mod tests {
             apply_event(&st.shared, &ev(EventKind::Modify(ModifyKind::Any), &[path]), generation, Instant::now());
             assert_eq!(lock_shared(&st.shared).exact_pending.len(), count);
         }
+        drop(paused);
         st.shutdown();
     }
 
@@ -4483,7 +4508,10 @@ mod tests {
         let link = entry_dir.join("doc.md");
         symlink(&first, &link).unwrap();
         let display = link.to_string_lossy().into_owned();
-        let state = FileWatcherState::default();
+        // 只检查手动投递的目标事件，隔离系统延迟送达的链接改建通知。
+        let (state, _) = fake_state();
+        let gate = pause_dispatcher(&state);
+        let paused = gate.lock().unwrap();
         let sink = TestSink::new();
         let sink_arc: Arc<dyn EventSink> = sink.clone();
         state.watch_impl(&display, sink_arc.clone()).unwrap();
@@ -4527,6 +4555,7 @@ mod tests {
         );
         assert!(lock_shared(&shared).exact_pending.contains_key(&loc));
         clear_shared_pending(&shared);
+        drop(paused);
         // 链接断开：逻辑入口保留，目标别名先退掉；重建目标后复核恢复。
         fs::remove_file(&link).unwrap();
         state.watch_impl(&display, sink_arc.clone()).unwrap();
@@ -4754,6 +4783,9 @@ mod tests {
         let upper_s = upper.to_string_lossy().into_owned();
         let lower_s = lower.to_string_lossy().into_owned();
         let state = FileWatcherState::default();
+        // 先完成两次订阅变更，再让分发线程处理保留目录的首次补查。
+        let gate = pause_dispatcher(&state);
+        let paused = gate.lock().unwrap();
         let sink = TestSink::new();
         let sink_arc: Arc<dyn EventSink> = sink.clone();
         let resp = state
@@ -4771,9 +4803,8 @@ mod tests {
             .unwrap();
         assert_eq!(resp2.watched, vec![root_s.clone(), upper_s.clone()]);
         assert!(resp2.failed.is_empty(), "{:?}", resp2.failed);
-        // 放掉同步后的补查防抖消息，后续只认真实文件系统通知
-        std::thread::sleep(Duration::from_millis(650));
-        let _ = sink.take_dirs();
+        drop(paused);
+        sink.wait_initial_tree_recheck(&upper_s);
         let mut got = Vec::new();
         for round in 0..12 {
             std::thread::sleep(Duration::from_millis(120));
@@ -4839,6 +4870,7 @@ mod tests {
             .sync_watched_dirs_inner(Some(root_s.clone()), vec![root_s.clone()], sink_arc)
             .unwrap();
         assert_eq!(resp.watched, vec![root_s.clone()]);
+        sink.wait_initial_tree_recheck(&root_s);
         let mut got = Vec::new();
         for round in 0..8 {
             std::thread::sleep(Duration::from_millis(150));
@@ -5859,11 +5891,18 @@ mod tests {
 
     #[test]
     fn reopen_same_name_does_not_reuse_old_pending_or_generation() {
+        for fsevents in [false, true] {
+            check_reopen_same_name(fsevents);
+        }
+    }
+
+    fn check_reopen_same_name(fsevents: bool) {
         let dir = TempDir::new();
         let a = dir.join("a.md");
         fs::write(&a, "v1").unwrap();
         let a_s = a.to_string_lossy().into_owned();
         let (state, ctrl) = fake_state();
+        state.lock_inner().fsevents = fsevents;
         let sink: Arc<dyn EventSink> = TestSink::new();
         state.watch_impl(&a_s, sink.clone()).unwrap();
         let shared = state.shared_arc();
@@ -5888,6 +5927,9 @@ mod tests {
         }
         assert_eq!(ctrl.alive(), 0);
         // 同名重新打开：新一代、新登记号，不复用旧待办，重新取初值
+        let gate = pause_dispatcher(&state);
+        let paused = gate.lock().unwrap();
+        let reopened_at = Instant::now();
         state.watch_impl(&a_s, sink.clone()).unwrap();
         let gen2 = {
             let guard = state.lock_inner();
@@ -5901,11 +5943,19 @@ mod tests {
         {
             let sh = lock_shared(&shared);
             assert!(sh.exact_pending.is_empty(), "新一代不复用旧待办");
-            assert!(sh.dir_pending.is_empty() && sh.tree_pending.is_empty() && sh.missing_pending.is_empty());
+            assert!(sh.tree_pending.is_empty() && sh.missing_pending.is_empty());
             assert_eq!(sh.dirs.len(), 1);
-            assert!(sh.files.get(&loc2).unwrap().verified.is_some(), "新登记应重新取初值");
+            let entry = &sh.files[&loc2];
+            assert!(entry.verified.is_some(), "新登记应重新取初值");
+            if fsevents {
+                assert_eq!(sh.dir_pending.len(), 1, "建流后只补查新登记的父目录");
+                assert!(sh.dir_pending[&entry.parent].first >= reopened_at, "不能沿用旧补查时间");
+            } else {
+                assert!(sh.dir_pending.is_empty());
+            }
             assert!(!sh.files.contains_key(&loc));
         }
+        drop(paused);
         state.unwatch_impl(&a_s).unwrap();
         assert_eq!(ctrl.alive(), 0);
     }
@@ -5935,6 +5985,7 @@ mod tests {
             .sync_watched_dirs_inner(Some(root_s.clone()), vec![root_s.clone()], sink_arc.clone())
             .unwrap();
         assert_eq!(resp.watched, vec![root_s.clone()]);
+        sink.wait_initial_tree_recheck(&root_s);
         let new_doc = root.join("new.md");
         fs::write(&new_doc, "n").unwrap();
         ctrl.send(ev(EventKind::Create(CreateKind::File), &[new_doc.as_path()]));
@@ -6257,6 +6308,7 @@ mod tests {
             .sync_watched_dirs_inner(Some(root_s.clone()), vec![root_s.clone()], sink_arc)
             .unwrap();
         assert_eq!(resp.watched, vec![root_s.clone()]);
+        sink.wait_initial_tree_recheck(&root_s);
         let mut got = Vec::new();
         for round in 0..10 {
             std::thread::sleep(Duration::from_millis(150));

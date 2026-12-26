@@ -148,17 +148,83 @@ async function workshop(width) {
   const first = '我用Markdown写了封信,想把山里的秋天寄给你。';
   await check(`article.querySelector('p').textContent==='${first}' && article.querySelectorAll('p')[1].getBoundingClientRect().bottom<=article.getBoundingClientRect().bottom && document.querySelector('canvas').getBoundingClientRect().top<innerHeight && !document.activeElement.isContentEditable`);
   await check(`!performance.getEntriesByType('resource').some(e=>/\\.epub|\\.webp|github|:36677\\//.test(e.name))`);
+  const signatures = await evaluate(`(() => {
+    const title = article.querySelector('h2');
+    const original = [...title.childNodes];
+    const ctx = document.querySelector('canvas').getContext('2d');
+    const draw = ctx.fillText;
+    const results = [];
+    ctx.fillText = function(...args) {
+      const [text, x, y] = args;
+      if (x === 36 && y === 272) results.push({text, width: this.measureText(text).width, argc: args.length});
+      return draw.apply(this, args);
+    };
+    try {
+      for (const name of ['   ', '  作者  ', '文'.repeat(320), 'W'.repeat(320), '😀'.repeat(320)]) {
+        title.textContent = name;
+        document.dispatchEvent(new Event('skinchange'));
+      }
+      return results;
+    } finally {
+      delete ctx.fillText;
+      title.replaceChildren(...original);
+      document.dispatchEvent(new Event('skinchange'));
+    }
+  })()`);
+  assert.equal(signatures.length, 5);
+  assert.equal(signatures[0].text, 'Blue Editor');
+  assert.equal(signatures[1].text, '作者');
+  for (const [i, {text, width, argc}] of signatures.entries()) {
+    assert.equal(argc, 3);
+    assert.ok(width > 0 && width <= 285, `${text} 宽 ${width}px`);
+    if (i >= 2) assert.match(text, [/^文+…$/u, /^W+…$/u, /^😀+…$/u][i - 2]);
+  }
   const colors = new Set();
   for (const [skin,radius] of Object.entries({porcelain:13,dusk:9,paper:6,midnight:11,obsidian:3,editorial:2})) {
     await evaluate(`document.querySelector('#palette [data-theme=${skin}]').click()`);
     await check(`document.documentElement.dataset.skin==='${skin}' && getComputedStyle(document.querySelector('.manuscript')).borderRadius==='${radius}px' && getComputedStyle(article).backgroundColor===getComputedStyle(document.querySelector('.manuscript')).backgroundColor`);
     colors.add(await evaluate(`document.querySelector('canvas').getContext('2d').getImageData(0,0,1,1).data.join()`));
+    // 只看正文、署名之外的右下角，确认每张卡都有实际可见的笔触。
+    await check(`(() => {
+      const pixels = document.querySelector('canvas').getContext('2d').getImageData(400,440,320,160).data;
+      let edges = 0;
+      for (let i=0; i<pixels.length; i+=4) {
+        if (i % 1280 && Math.abs(pixels[i+1] - pixels[i-3]) > 3) edges++;
+      }
+      return edges > 50;
+    })()`);
     if (skin==='obsidian') await check(`getComputedStyle(document.querySelector('.manuscript')).boxShadow==='none'`);
     if (skin==='editorial') await check(`getComputedStyle(article.firstElementChild).borderBottomStyle==='double'`);
     const name = mobile ? {porcelain:'06-mobile-porcelain-390',dusk:'07-mobile-dusk-390'} : {porcelain:'01-desktop-porcelain-hero',dusk:'02-desktop-dusk-hero',paper:'08-desktop-paper-hero',editorial:'09-desktop-editorial-hero'};
     if (name[skin]) await snap(name[skin]);
   }
   assert.equal(colors.size,6);
+  await click('.modes [data-mode=immersive]');
+  for (const skin of ['porcelain','paper','midnight','obsidian','dusk','editorial']) {
+    await evaluate(`document.querySelector('#palette [data-theme=${skin}]').click()`);
+    await check(`(() => {
+      const desk = document.querySelector('.desk');
+      const left = getComputedStyle(desk,'::before'), right = getComputedStyle(desk,'::after');
+      const lamp = getComputedStyle(desk.querySelector('.immersive-lamp'));
+      return document.querySelector('#try').dataset.immersiveWing==='mist'
+        && (lamp.display==='block')===${['midnight','obsidian','dusk'].includes(skin)}
+        && [left,right].every(s=>s.animationName==='none' && s.backgroundImage.includes('radial-gradient') && s.backgroundImage.includes('linear-gradient'))
+        && left.backgroundImage.includes('18%') && right.backgroundImage.includes('68%');
+    })()`);
+    await click('#atmosphere');
+    await check(`(() => {
+      const desk = document.querySelector('.desk'), bench = document.querySelector('#try');
+      return bench.dataset.immersiveWing==='desk' && document.querySelector('#atmosphere').textContent==='书案'
+        && ['::before','::after'].every(side=>{
+          const wing = getComputedStyle(desk,side);
+          return wing.backgroundImage==='none' && wing.backgroundColor===getComputedStyle(bench).backgroundColor
+            && wing.borderRightWidth==='1px' && wing.boxShadow.includes('inset')
+            && (${mobile} ? wing.display==='none' : wing.width==='159px');
+        });
+    })()`);
+    await click('#atmosphere');
+  }
+  await click('.modes [data-mode=daily]');
   if (mobile) {
     const point = await evaluate(`(()=>{const r=document.querySelector('#example').getBoundingClientRect();return {x:r.x+r.width/2,y:r.y+r.height/2}})()`);
     await evaluate(`document.querySelector('#example').scrollIntoView({block:'center'})`);

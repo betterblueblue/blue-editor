@@ -100,7 +100,10 @@
 
         <section id="pane-outline" class="spane hidden" role="tabpanel" aria-labelledby="tab-outline">
           <div class="outline-head">
-            <button type="button" id="btn-outline-right">停靠右侧</button>
+            <span id="outline-count" class="outline-count">大纲</span>
+            <button type="button" id="btn-outline-right" class="icon-btn" aria-label="停靠右侧" title="停靠到右侧">
+              <svg class="ui-ico" width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true" focusable="false"><rect x="2.5" y="4" width="19" height="16" rx="2"/><path d="M15.5 4v16M6 12h6m-3-3 3 3-3 3"/></svg>
+            </button>
           </div>
           <ul id="outline-list" class="outline-list" aria-label="文档大纲"></ul>
         </section>
@@ -187,7 +190,9 @@
       <aside id="outline-dock" class="hidden" tabindex="-1" aria-labelledby="outline-dock-title" inert>
         <div class="outline-head">
           <h2 id="outline-dock-title">大纲</h2>
-          <button type="button" id="btn-outline-left">收回左侧</button>
+          <button type="button" id="btn-outline-left" class="icon-btn" aria-label="收回左侧" title="收回左侧">
+            <svg class="ui-ico" width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true" focusable="false"><rect x="2.5" y="4" width="19" height="16" rx="2"/><path d="M8.5 4v16M18 12h-6m3-3-3 3 3 3"/></svg>
+          </button>
         </div>
       </aside>
     </div>

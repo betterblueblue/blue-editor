@@ -37,6 +37,7 @@ import { findMermaidBlocks } from './mermaidDom';
 import { createDiagramPngBatch, diagramPrintCss, embedDiagramSvgs, platformDiagramImages, type WordDiagram } from './mermaidExport';
 import { bridge, resolveLocalFilePath } from './bridge';
 import { migrateSkinId, type SkinId } from '../styles/skins';
+import { drawQuoteMotif } from '../../website/editor.js';
 import type { LocalAssetResolver, LocalAssetSnapshot } from '../ui/imageUpload';
 import {
   decodeBase64Bytes,
@@ -407,7 +408,6 @@ interface CardPalette {
   cardBg: string;
   cardGradient?: [string, string];
   border: string;
-  divider: string;
   accent: string;
   text: string;
   muted: string;
@@ -423,7 +423,6 @@ const CARD_PALETTES: Record<SkinId, CardPalette> = {
     bg: '#E1EEF2',
     cardBg: '#FCFEFF',
     border: '#C9DBE3',
-    divider: '#9EB9CA',
     accent: '#1954BC',
     text: '#20354A',
     muted: '#526880',
@@ -436,7 +435,6 @@ const CARD_PALETTES: Record<SkinId, CardPalette> = {
     bg: '#EDDBBA',
     cardBg: '#FFF4DB',
     border: '#D8C3A1',
-    divider: '#B59975',
     accent: '#9F3021',
     text: '#443126',
     muted: '#715741',
@@ -450,7 +448,6 @@ const CARD_PALETTES: Record<SkinId, CardPalette> = {
     bg: '#D8E2D6',
     cardBg: '#F5F6EC',
     border: '#C0CEBD',
-    divider: '#8EA38F',
     accent: '#005B40',
     text: '#242F29',
     muted: '#4F6256',
@@ -464,7 +461,6 @@ const CARD_PALETTES: Record<SkinId, CardPalette> = {
     cardBg: '#182740',
     cardGradient: ['#203150', '#101C32'],
     border: '#304562',
-    divider: '#4D6687',
     accent: '#7DCFFF',
     text: '#D6E3F8',
     muted: '#93ABCF',
@@ -477,11 +473,10 @@ const CARD_PALETTES: Record<SkinId, CardPalette> = {
     bg: '#10110F',
     cardBg: '#1C1E1B',
     border: '#373B33',
-    divider: '#53594C',
     accent: '#B7D77D',
     text: '#E0E3D9',
     muted: '#9EA593',
-    shadow: 'rgba(0, 0, 0, 0.56)',
+    shadow: 'transparent',
     radius: 16,
     borderWidth: 2,
     font: '"Inter", -apple-system, "PingFang SC", "Microsoft YaHei", sans-serif',
@@ -490,7 +485,6 @@ const CARD_PALETTES: Record<SkinId, CardPalette> = {
     bg: '#161311',
     cardBg: '#201C18',
     border: '#3B332B',
-    divider: '#564A3E',
     accent: '#D4A36A',
     text: '#E5DCD0',
     muted: '#9D8F7F',
@@ -629,6 +623,30 @@ export function renderQuoteCard(
   }
   ctx.fill();
 
+  // 署名和日期并排靠左，只有两者伸进右下角时才让底纹淡出。
+  const dateStr = new Date().toLocaleDateString('zh-CN');
+  const dateFont = `500 22px ${pal.font}`;
+  const nameFont = `600 26px ${pal.font}`;
+  ctx.font = dateFont;
+  const dw = ctx.measureText(dateStr).width;
+  ctx.font = nameFont;
+  const name = author.trim() || 'Blue Editor';
+  const available = cw - 136 - dw - 28;
+  const shorten = ctx.measureText(name).width > available;
+  const signature = shorten ? ellipsize(ctx, name, available) : name;
+  const dateX = cx + 68 + ctx.measureText(signature).width + 28;
+  const motifScale = cw / 360;
+  const footerBaseline = 82;
+  const overlaps = dateX + dw > cx + 180 * motifScale;
+  ctx.save();
+  ctx.clip();
+  ctx.translate(cx, cy + ch - 300 * motifScale);
+  ctx.scale(motifScale, motifScale);
+  drawQuoteMotif(ctx, resolvedSkin, overlaps ? 300 - footerBaseline / motifScale : undefined);
+  ctx.restore();
+
+  // 底纹重置了当前路径，重新描出边框。
+  traceRoundedRect(ctx, cx, cy, cw, ch, pal.radius);
   ctx.strokeStyle = pal.border;
   ctx.lineWidth = pal.borderWidth;
   ctx.stroke();
@@ -667,25 +685,14 @@ export function renderQuoteCard(
     y += lineHeight;
   }
 
-  // 底部署名与日期
-  ctx.strokeStyle = pal.divider;
-  ctx.lineWidth = 1.5;
-  ctx.beginPath();
-  ctx.moveTo(cx + 68, cy + ch - 132);
-  ctx.lineTo(cx + cw - 68, cy + ch - 132);
-  ctx.stroke();
-
+  // 短引线与官网一致，不穿过远山和月亮。
+  ctx.fillStyle = pal.accent;
+  ctx.fillRect(cx + 68, cy + ch - 132, 68, 4);
   ctx.fillStyle = pal.muted;
-
-  const dateStr = new Date().toLocaleDateString('zh-CN');
-  ctx.font = `500 22px ${pal.font}`;
-  const dw = ctx.measureText(dateStr).width;
-  ctx.fillText(dateStr, cx + cw - 68 - dw, cy + ch - 82);
-  ctx.font = `600 26px ${pal.font}`;
-  const name = author.trim() || 'Blue Editor';
-  const available = cw - 136 - dw - 28;
-  const shorten = ctx.measureText(name).width > available;
-  ctx.fillText(shorten ? ellipsize(ctx, name, available) : name, cx + 68, cy + ch - 82);
+  ctx.font = dateFont;
+  ctx.fillText(dateStr, dateX, cy + ch - footerBaseline);
+  ctx.font = nameFont;
+  ctx.fillText(signature, cx + 68, cy + ch - footerBaseline);
   return { truncated: truncated || shorten };
 }
 

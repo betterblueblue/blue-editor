@@ -1,5 +1,173 @@
 'use strict';
 
+/**
+ * 两端共用的卡片底纹。以 360 × 300 为画幅，调用方按纸宽等比缩放、靠底对齐。
+ * @param {CanvasRenderingContext2D} ctx
+ * @param {string} skin
+ * @param {number} [baseline] 署名或日期进入画面时，在字下留一带薄雾。
+ */
+export function drawQuoteMotif(ctx, skin, baseline) {
+  ctx.save();
+  ctx.lineCap = 'round';
+  ctx.lineJoin = 'round';
+  function ink(color) {
+    if (!baseline) return color;
+    const wash = ctx.createLinearGradient(0, baseline - 26, 0, baseline + 22);
+    wash.addColorStop(0, color);
+    wash.addColorStop(.32, color + '00');
+    wash.addColorStop(.62, color + '00');
+    wash.addColorStop(1, color);
+    return wash;
+  }
+  function dot(x, y, radius, color, alpha) {
+    ctx.globalAlpha = alpha;
+    ctx.fillStyle = color;
+    ctx.beginPath();
+    ctx.arc(x, y, radius, 0, Math.PI * 2);
+    ctx.fill();
+  }
+  function stroke(alpha, width) {
+    ctx.globalAlpha = alpha;
+    ctx.lineWidth = width;
+    ctx.stroke();
+  }
+  function hill(alpha) {
+    ctx.globalAlpha = alpha;
+    ctx.lineTo(361, 301);
+    ctx.closePath();
+    ctx.fill();
+  }
+  if (skin === 'paper') {
+    // 朱砂印点、远岫与水面上的细纹。
+    dot(246, 229, 5.5, '#B2412B', .34);
+    ctx.fillStyle = ink('#BA6940');
+    ctx.beginPath();
+    ctx.moveTo(158, 278);
+    ctx.bezierCurveTo(205, 277, 212, 247, 248, 261);
+    ctx.bezierCurveTo(277, 267, 300, 226, 320, 242);
+    ctx.bezierCurveTo(336, 253, 346, 236, 361, 233);
+    ctx.lineTo(361, 278);
+    ctx.globalAlpha = .09;
+    ctx.fill();
+    ctx.strokeStyle = ink('#A94D31');
+    for (let i = 0; i < 5; i++) {
+      ctx.beginPath();
+      ctx.moveTo(138 + i * 21, 290 + i * 3);
+      ctx.bezierCurveTo(218, 263 + i * 6, 267, 307 + i * 3, 361, 250 + i * 8);
+      stroke(.23 - i * .022, .75);
+    }
+  } else if (skin === 'editorial') {
+    // 细分栏线收在直角双线里，圆弧沿格线相切。
+    ctx.strokeStyle = ink('#005B40');
+    ctx.beginPath();
+    for (let x = 220; x <= 340; x += 24) {
+      ctx.moveTo(x, 292 - (x - 196) / 2);
+      ctx.lineTo(x, 300);
+    }
+    for (let y = 244; y <= 292; y += 24) {
+      ctx.moveTo(268 - (y - 244) * 2, y);
+      ctx.lineTo(360, y);
+    }
+    stroke(.14, .6);
+    ctx.beginPath();
+    ctx.arc(340, 292, 72, Math.PI, 1.5 * Math.PI);
+    ctx.moveTo(292, 292);
+    ctx.arc(340, 292, 48, Math.PI, 1.5 * Math.PI);
+    stroke(.22, .85);
+    ctx.lineJoin = 'miter';
+    for (const offset of [0, 3]) {
+      ctx.beginPath();
+      ctx.moveTo(196, 292 - offset);
+      ctx.lineTo(340 - offset, 292 - offset);
+      ctx.lineTo(340 - offset, 220);
+      stroke(.27, .8);
+    }
+  } else if (skin === 'midnight') {
+    // 弦月用两段曲线合围，不挖空夜色渐变。
+    ctx.fillStyle = '#DFEBFF';
+    ctx.beginPath();
+    ctx.moveTo(267, 220);
+    ctx.bezierCurveTo(254, 224, 261, 242, 274, 233);
+    ctx.bezierCurveTo(265, 234, 262, 226, 267, 220);
+    ctx.globalAlpha = .48;
+    ctx.fill();
+    for (const [x,y,r] of [[216,234,.8],[241,223,.55],[291,229,.9],[322,220,.6],[344,232,.7]]) {
+      dot(x, y, r, '#C7E4FF', .38);
+    }
+    ctx.fillStyle = ink('#86BAE6');
+    ctx.strokeStyle = ink('#BADFFF');
+    for (let i = 0; i < 3; i++) {
+      ctx.beginPath();
+      ctx.moveTo(128 + i * 41, 301);
+      ctx.bezierCurveTo(203 + i * 15, 235 + i * 29, 281, 302 - i * 12, 361, 228 + i * 22);
+      stroke(.15, .65);
+      hill(.075);
+    }
+  } else if (skin === 'obsidian') {
+    // 折线逐层错开，保留炭灰纸面的哑光。
+    ctx.strokeStyle = ink('#B5C2CA');
+    ctx.lineJoin = 'miter';
+    for (let i = 0; i < 9; i++) {
+      ctx.beginPath();
+      ctx.moveTo(141 + 13 * i, 301);
+      ctx.lineTo(230 + 5 * i, 250 + 6 * i);
+      ctx.lineTo(259 + 3 * i, 261 + 4 * i);
+      ctx.lineTo(314 - 2 * i, 220 + 8 * i);
+      ctx.lineTo(361, 244 + 5 * i);
+      stroke(.24 - i * .014, .7);
+    }
+  } else if (skin === 'dusk') {
+    dot(241, 229, 7.5, '#E5AC68', .36);
+    ctx.fillStyle = ink('#D2A471');
+    ctx.beginPath();
+    ctx.moveTo(120, 301);
+    ctx.bezierCurveTo(208, 268, 213, 242, 261, 261);
+    ctx.bezierCurveTo(296, 272, 308, 238, 361, 233);
+    hill(.105);
+    ctx.beginPath();
+    ctx.moveTo(181, 301);
+    ctx.bezierCurveTo(240, 278, 291, 297, 361, 245);
+    hill(.15);
+    ctx.strokeStyle = ink('#E7BD86');
+    for (const [x, y, h] of [[297,285,25],[314,277,46],[330,269,32]]) {
+      ctx.beginPath();
+      ctx.moveTo(x, y);
+      ctx.quadraticCurveTo(x + 1, y - h * .4, x - 2, y - h);
+      for (let n = 1; n <= 5; n++) {
+        const top = y - h + n * h * .13;
+        const span = h * (.055 + n * .032);
+        ctx.moveTo(x - 1 - span, top + 2);
+        ctx.quadraticCurveTo(x - 1, top, x - 2, top - 3);
+        ctx.quadraticCurveTo(x, top + 1, x + span, top + 3);
+      }
+      stroke(.31, 1.1);
+    }
+  } else {
+    // 青瓷的三重山脊由远及近，山肩保留原稿的起伏和留白。
+    dot(238, 228, 7.5, '#578BC6', .38);
+    ctx.fillStyle = ink('#326EAF');
+    ctx.beginPath();
+    ctx.moveTo(122, 301);
+    ctx.bezierCurveTo(166, 264, 182, 277, 217, 257);
+    ctx.bezierCurveTo(245, 241, 246, 254, 274, 229);
+    ctx.bezierCurveTo(285, 217, 303, 245, 320, 237);
+    ctx.bezierCurveTo(338, 232, 345, 222, 361, 219);
+    hill(.085);
+    ctx.beginPath();
+    ctx.moveTo(150, 301);
+    ctx.bezierCurveTo(211, 283, 222, 258, 252, 270);
+    ctx.bezierCurveTo(287, 281, 311, 210, 361, 254);
+    hill(.105);
+    ctx.beginPath();
+    ctx.moveTo(190, 301);
+    ctx.bezierCurveTo(222, 282, 251, 301, 281, 271);
+    ctx.bezierCurveTo(304, 251, 312, 282, 339, 258);
+    ctx.lineTo(361, 245);
+    hill(.13);
+  }
+  ctx.restore();
+}
+
 export function mountEditor(bench, { notify, guide = false }) {
 const $ = selector => bench.querySelector(selector);
 const $$ = selector => bench.querySelectorAll(selector);
@@ -455,30 +623,27 @@ function drawCard() {
   const color = name => style.getPropertyValue(`--ui-${name}`).trim();
   const ctx = canvas.getContext('2d');
   ctx.setTransform(2, 0, 0, 2, 0, 0);
-  ctx.fillStyle = color('bg');
+  const skin = root.dataset.skin;
+  if (skin === 'midnight') {
+    const night = ctx.createLinearGradient(0, 0, 360, 300);
+    night.addColorStop(0, '#203150');
+    night.addColorStop(1, '#101C32');
+    ctx.fillStyle = night;
+  } else ctx.fillStyle = color('bg');
   ctx.fillRect(0, 0, 360, 300);
-  ctx.fillStyle = color('accent');
-  if (guide) {
-    // 三层淡墨山脊随纸张换色，只占用署名右侧的留白。
-    ctx.save();
-    for (const [index,points] of [
-      [[126,300],[161,274],[197,268],[225,253],[248,248],[278,226],[315,240],[360,218]],
-      [[151,300],[201,285],[235,266],[263,273],[295,252],[328,236],[360,253]],
-      [[193,300],[224,289],[240,292],[271,281],[283,269],[304,264],[319,271],[360,246]],
-    ].entries()) {
-      ctx.globalAlpha = .062 + index * .032;
-      ctx.beginPath();
-      for (let n = 1; n < points.length; n++) {
-        const [left,y0] = points[n-1], [right,y1] = points[n];
-        for (let x=left; x<=right; x++) ctx.lineTo(x,y0+(y1-y0)*(x-left)/(right-left)+Math.sin(x*.35+index)*1.3+Math.sin(x*1.7)*.45);
-      }
-      ctx.lineTo(360,300);
-      ctx.fill();
+  let signature = article.querySelector('h2')?.textContent.trim() || 'Blue Editor';
+  const signatureFont = `14px ${style.getPropertyValue('--font-ui')}`;
+  ctx.font = signatureFont;
+  if (ctx.measureText(signature).width > 285) {
+    let prefix = '';
+    for (const char of Array.from(signature)) {
+      if (ctx.measureText(prefix + char + '…').width > 285) break;
+      prefix += char;
     }
-    ctx.globalAlpha = .33;
-    ctx.beginPath(); ctx.arc(238,228,8,0,Math.PI*2);ctx.fill();
-    ctx.restore();
+    signature = prefix + '…';
   }
+  drawQuoteMotif(ctx, skin, ctx.measureText(signature).width > 90 ? 272 : undefined);
+  ctx.fillStyle = color('accent');
   ctx.fillRect(297, 0, 20, 46);
   ctx.font = 'bold 62px Georgia';
   ctx.fillText('“', 32, 77);
@@ -513,8 +678,8 @@ function drawCard() {
   ctx.fillText(line, 36, y);
   ctx.fillStyle = color('accent');
   ctx.fillRect(36, 241, 34, 2);
-  ctx.font = `14px ${style.getPropertyValue('--font-ui')}`;
-  ctx.fillText(article.querySelector('h2')?.textContent || 'Blue Editor', 36, 272, 285);
+  ctx.font = signatureFont;
+  ctx.fillText(signature, 36, 272);
   canvas.setAttribute('aria-label', `金句卡片：${visible + line}`);
   if (truncated && guide) $('#card-info').textContent = '句子较长，只取前四行';
   else if (truncated) showNote('quote', '句子较长，图片只保留前四行。');

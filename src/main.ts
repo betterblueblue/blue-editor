@@ -1860,6 +1860,7 @@ function syncOutlineDock(options: { deferRender?: boolean } = {}): void {
   const avoided = normalizeOutlineDock(settings.outlineDock) === 'right' && !next.rightVisible;
   const avoidTip = '已选择右侧，空间够用时自动移过去。可在命令面板收回左侧';
   const rightTitle = avoided ? avoidTip : '停靠到右侧';
+  if (rightButton.dataset.avoided !== String(avoided)) rightButton.dataset.avoided = String(avoided);
   if (rightButton.title !== rightTitle) rightButton.title = rightTitle;
   if (rightButton.getAttribute('aria-description') !== (avoided ? avoidTip : '')) {
     rightButton.setAttribute('aria-description', avoided ? avoidTip : '');
@@ -2153,6 +2154,8 @@ function clearView(keepOutlineScroll = false) {
   // 换稿、清空或进入大文件模式时丢弃旧大纲的滚动位置与可见性记录；
   // 同一篇文稿在富文本、源码、分屏之间切换时传入 true，保留它的大纲滚动位置
   if (!keepOutlineScroll) {
+    // 大纲隐藏时不会立即重建列表，换稿时先清掉两侧栏头的旧数字。
+    updateOutlineCount(0);
     outlineScrollTop = 0;
     outlineScrollTab = '';
   }
@@ -2191,6 +2194,8 @@ function isolateEditorDuringSwitch(): void {
   activationSeq++;
   activeTabId = '';
   clearView();
+  $('outline-list').innerHTML = '';
+  outlineSnapshot = undefined;
   blueEd.suspendDocument();
   if (blueEd.editor.isEditable) blueEd.editor.setEditable(false, false);
   primarySource.readOnly = true;
@@ -4000,6 +4005,11 @@ function relocateOutlineHeading(oldSnap: OutlineSnapshot, index: number, clicked
   return moved;
 }
 
+function updateOutlineCount(count: number): void {
+  $('outline-count').textContent = count ? `共 ${count} 节` : '大纲';
+  $('outline-dock-title').textContent = count ? `大纲 · ${count} 节` : '大纲';
+}
+
 function renderOutline(captureScroll = true): void {
   const ul = $<HTMLElement>('outline-list');
   const tab = getActiveTab();
@@ -4013,6 +4023,7 @@ function renderOutline(captureScroll = true): void {
   if (isLargeFile()) {
     // 进入大文件丢弃旧位置，先清快照再显示暂停提示，不扫描正文
     outlineScrollTop = 0;
+    updateOutlineCount(0);
     ul.innerHTML = '<li class="empty-tip">大文件已暂停大纲</li>';
     if (isOutlineVisible()) {
       outlineVisibleApplied = true;
@@ -4023,6 +4034,7 @@ function renderOutline(captureScroll = true): void {
   }
   const source = usesSource();
   const heads: OutlineHeading[] = source ? sourceHeadings() : blueEd.getHeadings();
+  updateOutlineCount(heads.length);
   // 单次扫描统计每个「层级 + 文字」在全篇大纲中的出现总数，供旧侧栏项刷新后判断被点标题是否唯一
   const totals = new Map<string, number>();
   for (const h of heads) {

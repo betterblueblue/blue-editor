@@ -8,6 +8,7 @@ vi.mock('../bridge', () => ({
 }));
 
 import { bridge } from '../bridge';
+import { migrateSkinId } from '../../styles/skins';
 import { createBlueEditor } from '../../editor/createEditor';
 import { editorJsonToMarkdown, renderSplitPreview } from '../markdown';
 import { unzipSync, strFromU8 } from 'fflate';
@@ -509,11 +510,53 @@ describe('一稿多发（公众号 / 知乎 / 掘金）徽章横排行内联限�
   });
 });
 
+it('继承来的 constructor 不作为皮肤名，回退到青瓷', () => {
+  expect(migrateSkinId('constructor')).toBe('porcelain');
+});
+
 describe('renderQuoteCard', () => {
+  it.each([
+    // 统计裁剪区内的圆弧、三次曲线、填色和描边，避免六套皮肤退回同一底纹。
+    ['porcelain', 1, 8, 4, 0],
+    ['paper', 1, 8, 2, 5],
+    ['editorial', 2, 0, 0, 4],
+    ['midnight', 5, 5, 9, 3],
+    ['obsidian', 0, 0, 0, 9],
+    ['dusk', 1, 3, 3, 3],
+    ['zen', 1, 8, 2, 5],
+    ['unknown', 1, 8, 4, 0],
+  ] as const)('%s 在正文前绘制专属底纹，图案不超出纸边', (skin, arcs, curves, fills, strokes) => {
+    const counts = { arc: 0, bezierCurveTo: 0, fill: 0, stroke: 0 };
+    let depth = 0, clipDepth = 0;
+    const text: string[] = [];
+    const ctx = new Proxy({
+      save() { depth++; },
+      clip() { clipDepth = depth; },
+      restore() {
+        if (depth === clipDepth) clipDepth = 0;
+        depth--;
+      },
+      createLinearGradient: () => ({ addColorStop() {} }),
+      measureText: (value: string) => ({ width: value.length * 24 }),
+      fillText(value: string) {
+        expect(clipDepth).toBe(0);
+        expect(counts).toEqual({ arc: arcs, bezierCurveTo: curves, fill: fills, stroke: strokes });
+        text.push(value);
+      },
+    }, { get: (obj, key) => Reflect.get(obj, key) ?? (() => {
+      if (clipDepth && Object.hasOwn(counts, key)) counts[key as keyof typeof counts]++;
+    }) });
+    const canvas = { getContext: () => ctx } as unknown as HTMLCanvasElement;
+    expect(renderQuoteCard(canvas, '', '山中来信', skin).truncated).toBe(false);
+    expect([canvas.width, canvas.height, depth]).toEqual([900, 1200, 0]);
+    expect(text).toContain('写作本该轻快而专注。');
+    expect(text.at(-1)).toBe('山中来信');
+  });
   it('长哈希拆行并缩字，超长正文和署名省略且不撞日期', () => {
     const draws: { text: string; x: number; y: number; width: number; size: number }[] = [];
     const ctx = new Proxy({
       font: '',
+      createLinearGradient: () => ({ addColorStop() {} }),
       measureText(text: string) { return { width: text.length * Number(this.font.match(/(\d+)px/)![1]) }; },
       fillText(text: string, x: number, y: number) {
         draws.push({ text, x, y, ...this.measureText(text), size: Number(this.font.match(/(\d+)px/)![1]) });

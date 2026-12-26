@@ -131,7 +131,7 @@
 <tr id="key-enter" data-search data-group="focus"><th scope="row">跳转 <small>大纲目录</small></th><td data-platform="windows"><kbd>Enter</kbd></td><td data-platform="mac"><kbd>Enter</kbd></td></tr>
 <tr id="key-up" data-search data-group="focus"><th scope="row">上一项 <small>大纲目录</small></th><td data-platform="windows"><kbd>↑</kbd></td><td data-platform="mac"><kbd>↑</kbd></td></tr>
 <tr id="key-down" data-search data-group="focus"><th scope="row">下一项 <small>大纲目录</small></th><td data-platform="windows"><kbd>↓</kbd></td><td data-platform="mac"><kbd>↓</kbd></td></tr></tbody></table></div></details>
-<details class="volume" open><summary>完整手册 · v1.14.0</summary><section id="manual" tabindex="-1"><p data-search="" id="part-1">Blue Editor 是一款装在本机的所见即所得 Markdown 写作工具：写完能复制到公众号、知乎，也能导出长图、Word、EPUB 电子书、HTML 和 PDF。多平台复制和 Word、PDF、HTML 导出使用独立排版，发布前请看预览。EPUB 电子书可以离线阅读，排版会跟随阅读器的字体、字号和配色设置。</p>
+<details class="volume" open><summary>完整手册 · v1.14.1</summary><section id="manual" tabindex="-1"><p data-search="" id="part-1">Blue Editor 是一款装在本机的所见即所得 Markdown 写作工具：写完能复制到公众号、知乎，也能导出长图、Word、EPUB 电子书、HTML 和 PDF。多平台复制和 Word、PDF、HTML 导出使用独立排版，发布前请看预览。EPUB 电子书可以离线阅读，排版会跟随阅读器的字体、字号和配色设置。</p>
 <p data-search="" id="part-2">怎么读这份手册：</p>
 <ul>
 <li data-search="" id="part-3">第一次用，从<a href="#1-第一次打开写完并保存一篇文章">第 1 章</a>开始，几分钟就能写完第一篇。</li>
@@ -155,7 +155,7 @@
 <li data-search="" id="part-15">打开文件：点「文件」页的「打开」按钮，按 <code>Ctrl+O</code>（macOS <code>⌘+O</code>），或把 <code>.md</code> 文件拖进窗口。文档会留在顶栏标签页里，点一下切换；标签上的小圆点表示有未保存的改动。</li>
 <li data-search="" id="part-16">外部文件和目录树自动刷新：用别的软件在同一个文件夹里新增、删除、改名文档或子文件夹，或者改了当前打开的文档，Blue Editor 会自动跟上。平时主要盯着您正在浏览的根目录和展开的前两层目录，展开得更深或窗口切到别的程序一段时间后，切回 Blue Editor 时会再核对一遍（也会检查当前文档）。文件内容没变时不会动您的正文、光标、选区和滚动位置，列表也不会闪一下；正在新建、重命名、打开右键菜单、输入法正在组词或有弹窗时，更新会先等您忙完再悄悄补上，不会冲掉您正在敲的名字。外部修改已经落到当前文档时：如果文档没有未保存的改动，会先在时光机备份旧正文，再自动换成磁盘上的新版本（原稿已属大文件时暂停历史备份）；如果文档有没保存的改动，只会弹出「外部变更对比」让您看一眼红色（磁盘版本）和绿色（当前内容），点「保留当前修改」、按 Esc 或点外面都不会改您的稿子，同时会先暂停这份文档的自动保存，避免把外部内容覆盖掉。从 2 MB（2,000,000 字节）起的大文档不做全文对比，只保留顶部横幅和提示，点「加载磁盘版本」仍会核对指纹；超过 10 MB 时不载入磁盘版本，只提示保留当前稿。同一份外部版本只会自动问您一次，磁盘又出现更新的版本才会再问；想重新查看可以随时点顶部横幅里的「对比差异」。如果文件被别的软件删掉或改名，只会在顶部提示，不会把您的稿子当成未保存改动，也不会在后台偷偷把别的标签页切过去。</li>
 <li data-search="" id="part-17">搜索：侧栏切到「搜索」，或按 <code>Ctrl+Shift+F</code>（macOS <code>⌘+Shift+F</code>），输入关键词后按回车，点结果即可跳转。</li>
-<li data-search="" id="part-18">大纲：侧栏切到「大纲」，或按 <code>Ctrl+J</code>（macOS <code>⌘+J</code>）打开大纲浮层，点标题跳转，方向键选择，回车跳转，Esc 关闭，跳转后目标标题会短暂高亮。在「大纲」页点右上角「停靠右侧」，大纲会停到正文右边，左边可以同时浏览文件或搜索；点右栏顶端「收回左侧」移回左边。也可以在命令面板搜「大纲停靠到右侧」或「大纲收回左侧」。分屏或窗口太窄时，大纲会暂时留在左侧，条件恢复后自动回到右侧，设置不会被改动；沉浸模式下会暂时隐藏两侧栏，按 <code>Ctrl+J</code>（macOS 为 <code>⌘+J</code>）可临时查看目录。</li>
+<li data-search="" id="part-18">大纲：侧栏切到「大纲」，或按 <code>Ctrl+J</code>（macOS <code>⌘+J</code>）打开大纲浮层，点标题跳转，方向键选择，回车跳转，Esc 关闭，跳转后目标标题会短暂高亮。点「大纲」页右上角的「停靠右侧」图标，大纲就会移到正文右边，左边可以同时浏览文件或搜索。点右栏顶端的「收回左侧」图标就能移回来。也可以在命令面板搜「大纲停靠到右侧」或「大纲收回左侧」。分屏或窗口太窄时，大纲会暂时留在左侧，条件恢复后自动回到右侧，设置不会被改动；沉浸模式下会暂时隐藏两侧栏，按 <code>Ctrl+J</code>（macOS 为 <code>⌘+J</code>）可临时查看目录。</li>
 <li data-search="" id="part-19">分屏：按 <code>Ctrl+\</code>（macOS <code>⌘+\</code>）左右分屏，所见即所得配源码，源码模式配阅读预览。底部「同步滚动」默认开启，两边一起滚动；拖动中间分界线可在 28%～72% 间调宽，双击恢复等宽。在右侧选中源码时，点复制或生成金句卡只处理右侧选中的内容，不会读错成左侧正文的选区。右侧预览里的代码块与待办清单和编辑器使用同一套语法高亮与勾选样式；大文档里代码块特别多时，超出单次上色上限的代码块会先保持纯文本，避免卡顿。</li>
 </ol>
 <p data-search="" id="part-20">单独打开文件时不会加载父目录。大纲能停在右边时，左边仍可看文件或搜索。大纲在左边且当前是文件页时，会临时切到大纲。原来收起的左栏不会自动展开。想看同目录文件，点侧栏「文件」→「打开当前文件所在文件夹」，该目录就会成为工作区。</p>
@@ -198,7 +198,7 @@
 <li data-search="" id="part-42">知乎专栏和掘金 / CSDN 会保留原链接，不生成脚注。</li>
 </ul>
 </li>
-<li data-search="" id="part-43"><strong>金句卡</strong>：选中一段话再打开发布台，切到「金句卡」，文案默认取选中文字或正文第一句较长的话，署名默认用文件名，可改文案、换 6 种风格，点「复制高清卡片图」或「保存 PNG」。</li>
+<li data-search="" id="part-43"><strong>金句卡</strong>：选中一段话再打开发布台，切到「金句卡」，文案默认取选中文字或正文第一句较长的话，署名默认用文件名。你可以修改文案和署名，切换 6 套皮肤看看各自的浅底纹。日期就在署名旁，署名太长时底纹会变淡，放不下的文字会用省略号代替。确认效果后，点「复制高清卡片图」或「保存 PNG」。</li>
 <li data-search="" id="part-44"><strong>导出图片（长图）</strong>：仅桌面端（Windows 和 macOS）可用。选「桌面版」或「手机版」宽度，按当前皮肤配色生成整篇长图，可「复制图片」或「保存 PNG」。文章特别高时会自动降倍，详见<a href="#faq-8">第 8 章第 8 问</a>。如果本次打开软件后刚把图片上传到本机图床，面板里会多出当次选择：「本次会话刚上传的 N 张图片：使用上传前的本地图片」或「仅用外链」。有可用的本地副本时需要先明确选择一种图片方式，选定后才会按所选方式生成预览，切换后会重新生成；生成结果会分别说明复用了几张本地副本、最终有几张图片没能嵌入。这个选择只在本次弹窗有效，不会改全局设置。</li>
 <li data-search="" id="part-45"><strong>文档导出</strong>：
 <ul>

@@ -71,8 +71,14 @@ $('#example').onclick = () => {
 $('#dock').onclick = event => {
   event.currentTarget.textContent = bench.classList.toggle('right') ? '← 收回左侧' : '停靠右侧 →';
 };
+const lamp = node('div', null, 'immersive-lamp');
+lamp.setAttribute('aria-hidden', 'true');
+bench.querySelector('.desk').append(lamp);
+bench.dataset.immersiveWing = 'mist';
 $('#atmosphere').onclick = event => {
-  event.currentTarget.textContent = bench.classList.toggle('wood') ? '书案' : '晨雾';
+  const desk = bench.dataset.immersiveWing !== 'desk';
+  bench.dataset.immersiveWing = desk ? 'desk' : 'mist';
+  event.currentTarget.textContent = desk ? '书案' : '晨雾';
 };
 const focus = $('#focus-mode'), type = $('#type-mode');
 function center() {
@@ -108,7 +114,10 @@ function zoom(value) {
 }
 preferences.append(button('A−',()=>zoom(size-.5)),sizeLabel,button('A+',()=>zoom(size+.5)),button('复位',()=>zoom(15.5)),
   '行距',choices(['1.65','1.82','2.0'],i => { article.style.lineHeight = [1.65,1.82,2][i]; },-1),
-  '版心',choices(['680','780','1080','全宽'],i => { bench.style.setProperty('--measure',['680px','780px','1080px','100%'][i]); },-1),
+  '版心',choices(['680','780','1080','全宽'],i => {
+    bench.style.setProperty('--measure',['680px','780px','1080px','100%'][i]);
+    bench.classList.toggle('wide',i >= 2);
+  },-1),
   button('完成',()=>editor.changeMode('daily')));
 function view() {
   const mode = bench.dataset.mode;

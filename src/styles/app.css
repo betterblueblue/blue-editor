@@ -618,50 +618,45 @@ html.boot-immersive #statusbar {
   flex: none;
   display: flex;
   align-items: center;
-  justify-content: flex-end;
+  justify-content: space-between;
   gap: 6px;
   min-height: 32px;
-  padding-inline: 10px 4px;
-  margin-top: 2px;
+  margin: 2px 6px 0;
+  padding-inline: 9px 5px;
+  border-bottom: 1px solid color-mix(in srgb, var(--ui-border) 75%, transparent);
 }
 
-#outline-dock .outline-head {
-  justify-content: space-between;
-  padding-inline: 2px;
-}
-
+.outline-count,
 .outline-head h2 {
-  margin: 0;
   min-width: 0;
-  font-family: var(--font-ui, var(--font-body));
-  font-size: 13.5px;
-  font-weight: 600;
+  font-variant-numeric: tabular-nums;
   line-height: 1.4;
-  color: var(--ui-heading);
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
 }
 
-.outline-head button {
-  flex: none;
-  min-height: 26px;
-  padding: 2px 7px;
-  border: 0;
-  border-radius: var(--ui-radius-sm);
-  background: transparent;
-  color: var(--ui-text2);
-  font-family: var(--font-ui, var(--font-body));
+.outline-count {
   font-size: 12px;
-  line-height: 1.4;
-  white-space: nowrap;
-  cursor: pointer;
-  transition: background-color 120ms ease, color 120ms ease;
+  color: var(--ui-muted);
 }
 
-.outline-head button:hover {
-  background: var(--ui-hover);
-  color: var(--ui-text);
+.outline-head h2 {
+  margin: 0;
+  font-size: 13px;
+  font-weight: 600;
+  color: var(--ui-heading);
+}
+
+.outline-head .icon-btn {
+  flex: none;
+  width: 26px;
+  height: 26px;
+  border: 0;
+}
+
+.outline-head [data-avoided="true"]:where(:not(:hover, :active)) {
+  color: color-mix(in srgb, var(--ui-accent) 70%, var(--ui-text2));
 }
 
 .outline-head button:active {

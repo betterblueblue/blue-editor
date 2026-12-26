@@ -56,7 +56,7 @@ h1 { font-size: clamp(32px,3.9vw,54px); letter-spacing: -.04em }
 #try[data-mode=source] #source { resize: none; padding: clamp(14px,3vw,27px) clamp(14px,3vw,27px) 40px; font: 15px/1.85 var(--font-mono); outline-offset: -2px }
 #try[data-mode=split] .manuscript { flex-grow: 0 }
 #try[data-mode=wechat] .handset { flex: 0 0 391px }
-#try[data-mode=immersive] .manuscript { max-width: var(--measure,740px) }
+#try[data-mode=immersive] .manuscript { max-width: var(--measure,780px); border: 0; border-radius: 0; box-shadow: none }
 #try.adjust .manuscript { max-width: var(--measure,780px) }
 #try.adjust .art,#try:has(#toggle-outline[aria-expanded=true]).right .art { display: none }
 #try.right #outline-links { order: 2; flex-basis: 24% }
@@ -73,7 +73,56 @@ h1 { font-size: clamp(32px,3.9vw,54px); letter-spacing: -.04em }
 .placeholder strong { display: block; color: var(--ui-accent) }
 .flash { background: var(--ui-find-bg); outline: 1px solid var(--ui-accent); animation: glow .4s ease-out }
 @keyframes glow { from { background: var(--ui-selection-bg) } }
-#try[data-mode=immersive].wood .desk::before { background: repeating-linear-gradient(94deg,var(--imm-shadow) 0,transparent 2px 6px),linear-gradient(120deg,#76563080,#c08f4a22); animation: none }
+/* 沿用桌面默认 1048px 开口。试写台有最大宽度，两翼最多延伸到版心边缘。 */
+#try[data-mode=immersive] .desk {
+  padding: 0;
+  background: var(--ui-sheet);
+  box-shadow: none;
+}
+#try[data-mode=immersive] .desk::before,
+#try[data-mode=immersive] .desk::after {
+  box-sizing: border-box;
+  pointer-events: none;
+  inset: 0 auto 0 0;
+  height: auto;
+  width: min(calc((100vw - 1048px) / 2), calc((100% - var(--measure,780px)) / 2));
+  opacity: 1;
+  animation: none;
+  background: radial-gradient(ellipse 98% 51% at 0% var(--dawn, 18%), var(--imm-haze), transparent),
+    linear-gradient(90deg, var(--imm-mist), color-mix(in srgb, var(--imm-mist) 67%, var(--ui-sheet)) 36%, var(--ui-sheet) 99%);
+}
+#try[data-mode=immersive] .desk::after { left: auto; right: 0; transform: scaleX(-1); --dawn: 68% }
+#try[data-mode=immersive][data-immersive-wing=desk] .desk::before,
+#try[data-mode=immersive][data-immersive-wing=desk] .desk::after {
+  background: var(--ui-desk);
+  border-right: 1px solid var(--imm-edge);
+  box-shadow: inset -7px 0 7px -7px var(--imm-shadow);
+}
+/* 宽敞或全宽版心在手册里也放不下两侧各 32px 的最小留白。 */
+#try[data-mode=immersive].wide .desk::before,#try[data-mode=immersive].wide .desk::after { display: none }
+@media (width < 1112px) {
+  #try[data-mode=immersive] .desk::before,#try[data-mode=immersive] .desk::after { display: none }
+}
+.immersive-lamp { display: none; pointer-events: none; position: absolute }
+:is([data-skin=midnight],[data-skin=obsidian],[data-skin=dusk]) #try[data-mode=immersive] .immersive-lamp {
+  display: block;
+  top: 0;
+  left: 50%;
+  transform: translateX(-50%);
+  width: min(94%, calc(var(--measure,780px) + 178px));
+  height: 87px;
+  background: radial-gradient(ellipse 50% 95% at 50% 0, color-mix(in srgb, var(--imm-beam) 5%, transparent), transparent);
+  z-index: 2;
+}
+.immersive-lamp::before,.immersive-lamp::after {
+  content: '';
+  position: absolute;
+  inset: 0 6% auto;
+  height: 1px;
+  background: linear-gradient(90deg, transparent, color-mix(in srgb, var(--imm-beam) 27%, transparent) 16%, color-mix(in srgb, var(--imm-beam) 58%, transparent) 50%, color-mix(in srgb, var(--imm-beam) 27%, transparent) 84%, transparent);
+}
+.immersive-lamp::after { height: 7px; filter: blur(5px); opacity: .21 }
+#try[data-mode=immersive] #article:not(:hover,:focus-within) { scrollbar-color: transparent transparent }
 [data-mode=immersive].focused #article > :not(.active) { opacity: var(--focus-dim-opacity) }
 [data-mode=immersive].typing #article { padding-block: calc(var(--desk-height)/2 - 30px) }
 [data-mode=immersive].typing #article > .active { background: var(--typewriter-line-bg); box-shadow: inset 2px 0 var(--ui-accent); padding-left: 8px }

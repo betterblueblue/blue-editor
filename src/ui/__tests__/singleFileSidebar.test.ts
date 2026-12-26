@@ -1375,6 +1375,94 @@ describe('右侧大纲：开机、单文件引导与手动切页', () => {
 describe('右侧大纲：按钮、命令、避让、键盘与焦点', () => {
   const wide = { workspaceWidth: 1366, sidebarWidth: 248 };
 
+  function expectOutlineHeaders(left: string, right: string) {
+    expect(el('outline-count').textContent).toBe(left);
+    expect(el('outline-dock-title').textContent).toBe(right);
+    expect(el('outline-dock-title').childElementCount).toBe(0);
+  }
+
+  it('两个栏头随标题编辑、切换模式、停靠、新建与关闭标签同步更新', async () => {
+    await boot({
+      startupFiles: ['/notes/a.md'],
+      contents: { '/notes/a.md': '# 甲\n\n## 乙' },
+      settings: { sidebarPane: 'outline' }, layout: wide,
+    });
+    expectOutlineHeaders('共 2 节', '大纲 · 2 节');
+    el('btn-outline-right').click();
+    expectOutlineHeaders('共 2 节', '大纲 · 2 节');
+    el('btn-source').click();
+    const src = el<HTMLTextAreaElement>('source-editor');
+    src.value = '# 甲\n\n## 乙\n\n### 丙\n\n```\n# 代码\n```';
+    src.dispatchEvent(new Event('input'));
+    await vi.waitFor(() => expectOutlineHeaders('共 3 节', '大纲 · 3 节'));
+    el('btn-source').click();
+    expectOutlineHeaders('共 3 节', '大纲 · 3 节');
+    el('btn-new-tab').click();
+    expectOutlineHeaders('大纲', '大纲');
+    expect(el('outline-list').textContent).toBe('当前文档暂无标题');
+    document.querySelector<HTMLButtonElement>('.tab-item.active .tab-close')!.click();
+    await vi.waitFor(() => expectOutlineHeaders('共 3 节', '大纲 · 3 节'));
+    el('btn-outline-left').click();
+    expectOutlineHeaders('共 3 节', '大纲 · 3 节');
+  });
+
+  it('关闭最后一页等待退出时清空旧标题和两侧计数', async () => {
+    const { bridge, windowDestroy } = await boot({
+      startupFiles: ['/a.md'], contents: { '/a.md': '# 旧稿' },
+      settings: { sidebarPane: 'outline', closeLastTabExits: true }, layout: wide,
+    });
+    vi.spyOn(bridge, 'isDesktop').mockReturnValue(true);
+    let finish!: () => void;
+    windowDestroy.mockImplementationOnce(() => new Promise<void>(resolve => { finish = resolve; }));
+    expect(el('outline-list').textContent).toBe('旧稿');
+    document.querySelector<HTMLButtonElement>('.tab-item.active .tab-close')!.click();
+    await vi.waitFor(() => expect(windowDestroy).toHaveBeenCalled());
+    expectOutlineHeaders('大纲', '大纲');
+    expect(el('outline-list').textContent).toBe('');
+    finish();
+    await settleMicrotasks();
+  });
+
+  it('关闭短稿后等待相邻长稿挂载时清空大纲，挂载后显示长稿标题和节数', async () => {
+    await boot({
+      startupFiles: ['/big.md', '/short.md'], rafQueue: true,
+      contents: { '/big.md': '# 长稿\n\n## 下节\n\n' + 'a'.repeat(410_000), '/short.md': '# 短稿' },
+      settings: { sidebarPane: 'outline' }, layout: wide,
+    });
+    expect(el('outline-list').textContent).toBe('短稿');
+    vi.useFakeTimers();
+    document.querySelector<HTMLButtonElement>('.tab-item.active .tab-close')!.click();
+    await vi.advanceTimersByTimeAsync(0);
+    expect(document.querySelector('.tab-item.active')).toBeNull();
+    expectOutlineHeaders('大纲', '大纲');
+    expect(el('outline-list').textContent).toBe('');
+    rafCallbacks.splice(0).forEach(cb => cb(0));
+    await vi.advanceTimersByTimeAsync(50);
+    expect(outlineItems().map(li => li.textContent)).toEqual(['长稿', '下节']);
+    expectOutlineHeaders('共 2 节', '大纲 · 2 节');
+  });
+
+  it('大文件暂停时两侧都只显示大纲，切回普通稿后恢复节数', async () => {
+    const booted = await boot({
+      startupFiles: ['/notes/a.md'],
+      readImpl: async path => path.endsWith('big.md')
+        ? readFile(path, '# 暂停解析', { diskBytes: 2_000_000 })
+        : readFile(path, '# 普通稿'),
+      settings: { sidebarPane: 'outline' }, layout: wide,
+    });
+    expectOutlineHeaders('共 1 节', '大纲 · 1 节');
+    await booted.app.openFileByPath('/notes/big.md');
+    expect(el('outline-list').textContent).toBe('大文件已暂停大纲');
+    expectOutlineHeaders('大纲', '大纲');
+    tabButton('files').click();
+    clickTab('a.md');
+    tabButton('outline').click();
+    expectOutlineHeaders('共 1 节', '大纲 · 1 节');
+    tabButton('files').click();
+    el('btn-new-tab').click();
+    expectOutlineHeaders('大纲', '大纲');
+  });
+
   it('从左栏点「停靠右侧」能放下：只保存方向，列表移入右栏并隐藏大纲页签，焦点转到「收回左侧」', async () => {
     const booted = await boot({
       tauri: true,
@@ -1386,6 +1474,15 @@ describe('右侧大纲：按钮、命令、避让、键盘与焦点', () => {
     expect(outlineParentId()).toBe('pane-outline');
     const ul = el('outline-list');
     const oldItems = outlineItems();
+    for (const [id, label] of [['btn-outline-right', '停靠右侧'], ['btn-outline-left', '收回左侧']]) {
+      expect(el(id).getAttribute('aria-label')).toBe(label);
+      expect(el(id).querySelector('svg')?.getAttribute('aria-hidden')).toBe('true');
+      expect(el(id).textContent?.trim()).toBe('');
+    }
+    expect(el('btn-outline-left').title).toBe('收回左侧');
+    expect(el('btn-outline-right').title).toBe('停靠到右侧');
+    expect(el('btn-outline-right').getAttribute('aria-description')).toBe('');
+    expect(el('btn-outline-right').dataset.avoided).toBe('false');
     el('btn-outline-right').focus();
     expect(document.activeElement).toBe(el('btn-outline-right'));
     el('btn-outline-right').click();
@@ -1446,6 +1543,7 @@ describe('右侧大纲：按钮、命令、避让、键盘与焦点', () => {
     expect(activePane()).toBe('outline');
     expect(document.activeElement).toBe(el('btn-outline-right'));
     expect(el('btn-outline-right').title).toBe('已选择右侧，空间够用时自动移过去。可在命令面板收回左侧');
+    expect(el('btn-outline-right').dataset.avoided).toBe('true');
     expect(el('btn-outline-right').getAttribute('aria-description')).toBe('已选择右侧，空间够用时自动移过去。可在命令面板收回左侧');
     expect(el('workspace').style.getPropertyValue('--outline-reserve')).toBe('0px');
     expect(booted.prefs.outlineDock).toBe('right');
@@ -1472,6 +1570,9 @@ describe('右侧大纲：按钮、命令、避让、键盘与焦点', () => {
     expect(activePane()).toBe('files');
     expect(tabButton('outline').classList.contains('hidden')).toBe(true);
     expect(document.activeElement).toBe(el('btn-outline-left'));
+    expect(el('btn-outline-right').title).toBe('停靠到右侧');
+    expect(el('btn-outline-right').getAttribute('aria-description')).toBe('');
+    expect(el('btn-outline-right').dataset.avoided).toBe('false');
     expect(el('toast').textContent).toBe('');
     expect(booted.prefs.outlineDock).toBe('right');
 

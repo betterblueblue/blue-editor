@@ -20,7 +20,7 @@ import {
   sectionPageSizeDefaults,
 } from 'docx';
 import katex from 'katex';
-import { generateJSON, type JSONContent } from '@tiptap/core';
+import { generateJSON, Node as TiptapNode, type JSONContent } from '@tiptap/core';
 import StarterKit from '@tiptap/starter-kit';
 import ImageExtension from '@tiptap/extension-image';
 import TableExtension from '@tiptap/extension-table';
@@ -31,7 +31,8 @@ import TaskList from '@tiptap/extension-task-list';
 import TaskItem from '@tiptap/extension-task-item';
 import { MathInline, MathBlock, Callout, RawHtmlBlock, LineBreakDisplay } from '../editor/extensions';
 import { DARK_HLJS_STYLES, highlightCodeBlocks, LIGHT_HLJS_STYLES } from './codeHighlighter';
-import { isAllowedImage, markdownToCleanHtml, markdownToEditorHtml, renderRawHtmlPreview, upgradeTaskLists } from './markdown';
+import { extractMarkdownHeadings, isAllowedImage, markdownToCleanHtml, markdownToEditorHtml, renderRawHtmlPreview, upgradeTaskLists } from './markdown';
+import { assignDomHeadingIdsAndRewriteAnchors, collectDomHeadingItems, extractHeadingsFromHtmlFragment } from './toc';
 import { isMermaidLanguage } from './mermaid';
 import { findMermaidBlocks } from './mermaidDom';
 import { createDiagramPngBatch, diagramPrintCss, embedDiagramSvgs, platformDiagramImages, type WordDiagram } from './mermaidExport';
@@ -133,7 +134,7 @@ export function buildPlatformHtml(
   softLineBreaks?: boolean,
 ): { html: string; plain: string; localImgCount: number; remoteImgCount: number; refCount: number } {
   const host = document.createElement('div');
-  host.innerHTML = markdownToCleanHtml(markdown, { renderMath: true, softLineBreaks });
+  host.innerHTML = markdownToCleanHtml(markdown, { renderMath: true, softLineBreaks, tocMode: 'plain' });
 
   return formatPlatformHost(host, platform, themeKey);
 }
@@ -148,7 +149,7 @@ export function buildPlatformArticle(
   markdown: string, platform: PublishPlatform, themeKey: PublishThemeKey, signal?: AbortSignal, softLineBreaks?: boolean,
 ): PlatformArticle | Promise<PlatformArticle> {
   const host = document.createElement('div');
-  host.innerHTML = markdownToCleanHtml(markdown, { renderMath: true, softLineBreaks });
+  host.innerHTML = markdownToCleanHtml(markdown, { renderMath: true, softLineBreaks, tocMode: 'plain' });
   const blocks = findMermaidBlocks(host);
   if (!blocks.length) return formatPlatformHost(host, platform, themeKey);
   return platformDiagramImages(blocks, signal).then(generated => {
@@ -212,6 +213,13 @@ function formatPlatformHost(
     wrap.setAttribute('aria-label', '表格');
     table.replaceWith(wrap);
     wrap.appendChild(table);
+  });
+
+  // 发布时会清掉全部 id，三个平台统一解包指向页内锚点的链接，保留内部文字和行内格式，避免留下死链。
+  host.querySelectorAll<HTMLAnchorElement>('a[href]').forEach((a) => {
+    const href = a.getAttribute('href') || '';
+    if (!href.trim().startsWith('#')) return;
+    a.replaceWith(...Array.from(a.childNodes));
   });
 
   // 公众号外链自动转为文末参考资料脚注；知乎/掘金保留原链接
@@ -373,6 +381,29 @@ function formatPlatformHost(
     const base = (img.getAttribute('style') || '').trim().replace(/;+$/, '');
     const limit = 'max-height: 28px; width: auto; height: auto;';
     img.setAttribute('style', base ? `${base}; ${limit}` : limit);
+  });
+
+  // 目录在平台侧是静态列表：清理类名之前先把底框、字号和逐级缩进写成内联样式，粘贴后仍然清晰。
+  const tocTone = themeKey === 'tech'
+    ? { bg: '#f0fdfa', border: '#ccfbf1', title: '#115e59', text: '#334155' }
+    : themeKey === 'simple'
+      ? { bg: '#f8f9fb', border: '#e2e5ea', title: '#1f2937', text: '#374151' }
+      : { bg: '#f5f8ff', border: '#dbe6fb', title: '#1e40af', text: '#334155' };
+  host.querySelectorAll<HTMLElement>('.md-toc').forEach((nav) => {
+    nav.style.cssText += `;margin:14px 0;padding:10px 14px 12px;border:1px solid ${tocTone.border};border-radius:8px;background:${tocTone.bg}`;
+  });
+  host.querySelectorAll<HTMLElement>('.md-toc-title').forEach((el) => {
+    el.style.cssText += `;margin:0 0 6px;font-size:14px;font-weight:600;line-height:1.5;letter-spacing:0.06em;color:${tocTone.title}`;
+  });
+  host.querySelectorAll<HTMLElement>('.md-toc-list').forEach((el) => {
+    el.style.cssText += ';list-style:none;margin:0;padding-left:0';
+  });
+  host.querySelectorAll<HTMLElement>('.md-toc-item').forEach((el) => {
+    const depth = Math.max(0, Math.min(5, Number(el.getAttribute('data-depth')) || 0));
+    el.style.cssText += `;list-style:none;margin:3px 0;padding-left:${depth * 16}px;font-size:14px;line-height:1.7;color:${tocTone.text};overflow-wrap:anywhere`;
+  });
+  host.querySelectorAll<HTMLElement>('.md-toc-text').forEach((el) => {
+    el.style.cssText += ';color:inherit;line-height:inherit';
   });
 
   host.querySelectorAll('*').forEach((el) => {
@@ -900,6 +931,16 @@ const HEADING_LEVELS: Record<number, (typeof HeadingLevel)[keyof typeof HeadingL
   6: HeadingLevel.HEADING_6,
 };
 
+// Word 导出时临时解析目录占位，不依赖编辑区是否注册了目录节点。
+const WordToc = TiptapNode.create({
+  name: 'toc',
+  group: 'block',
+  atom: true,
+  addAttributes() { return { raw: { default: '[TOC]' } }; },
+  parseHTML() { return [{ tag: 'div[data-type="toc"]' }, { tag: 'nav[data-type="toc"]' }]; },
+  renderHTML() { return ['div', { 'data-type': 'toc' }]; },
+});
+
 export async function exportDocxBytes(
   input: JSONContent | string,
   path: string | null = null,
@@ -907,10 +948,13 @@ export async function exportDocxBytes(
   options: WordExportOptions = {},
 ): Promise<Uint8Array> {
   const docJson = typeof input === 'string' ? generateJSON(markdownToEditorHtml(input), [
-    StarterKit, LineBreakDisplay, ImageExtension.configure({ inline: true, allowBase64: true }),
+    StarterKit, WordToc, LineBreakDisplay, ImageExtension.configure({ inline: true, allowBase64: true }),
     TableExtension, RowExtension, CellExtension, HeaderExtension,
     TaskList, TaskItem.configure({ nested: true }), MathInline, MathBlock, Callout, RawHtmlBlock,
   ]) : input;
+  const tocHeadings: WordTocHeading[] = typeof input === 'string'
+    ? extractMarkdownHeadings(input).map(({ level, text }) => ({ level, text }))
+    : wordJsonHeadings(docJson);
   const stats: WordExportStats = options.stats ?? { reusedLocalCount: 0, missingImageCount: 0 };
   stats.reusedLocalCount = 0;
   stats.missingImageCount = 0;
@@ -929,7 +973,7 @@ export async function exportDocxBytes(
       for (const child of node.content || []) await loadImages(child);
     }
     await loadImages(docJson);
-    const children = wordBlocks(docJson, images, diagrams, softLineBreaks);
+    const children = wordBlocks(docJson, images, diagrams, softLineBreaks, 0, '', wordWidth, false, tocHeadings);
     const doc = new Document({ sections: [{ children }] });
     const blob = await Packer.toBlob(doc);
     return new Uint8Array(await blob.arrayBuffer());
@@ -948,10 +992,11 @@ export function countExternalImages(markdown: string, softLineBreaks?: boolean):
 }
 
 // 只取离线文档中的文字，不把原始节点或属性插入页面。折叠状态不影响导出。
-function wordHtmlParagraphs(raw: string) {
+function wordHtmlParagraphs(raw: string, topLevel: boolean) {
   const { body } = new DOMParser().parseFromString(raw, 'text/html');
   body.querySelectorAll('script, style, iframe, object, embed, template, noscript').forEach(el => el.remove());
-  const paragraphs: { text: string; bold: boolean }[] = [];
+  const headings = new Map(topLevel ? collectDomHeadingItems(body).map(({ element, text }) => [element, text]) : []);
+  const paragraphs: { text: string; bold: boolean; level?: number }[] = [];
   let buffer = '';
   function flush(bold: boolean) {
     // 折叠块也可以直接写多段文字，不一定有 <p> 标签。
@@ -966,6 +1011,12 @@ function wordHtmlParagraphs(raw: string) {
       if (node.nodeType === Node.TEXT_NODE) {
         buffer += node.textContent;
       } else if (node instanceof Element) {
+        const heading = headings.get(node);
+        if (heading) {
+          flush(bold);
+          paragraphs.push({ text: heading, bold, level: Number(node.tagName.slice(1)) });
+          continue;
+        }
         const block = node.matches(
           'details, summary, div, p, br, hr, section, article, header, footer, aside, h1, h2, h3, h4, h5, h6, ' +
           'blockquote, pre, li, dt, dd, figure, figcaption, caption, tr, th, td'
@@ -998,9 +1049,34 @@ function wordCalloutTitle(kind: unknown): string {
   return Object.prototype.hasOwnProperty.call(WORD_CALLOUT_LABELS, key) ? WORD_CALLOUT_LABELS[key] : '说明';
 }
 
+type WordTocHeading = { level: number; text: string };
+
+function wordInlineText(nodes?: JSONContent[]): string {
+  return (nodes || []).map((n) => {
+    if (n.type === 'text') return n.text || '';
+    if (n.type === 'hardBreak' || n.type === 'lineBreakDisplay') return ' ';
+    if (n.type === 'mathInline') return String(n.attrs?.latex ?? '');
+    if (n.type === 'image') return '';
+    return wordInlineText(n.content);
+  }).join('').replace(/\s+/g, ' ').trim();
+}
+
+function wordJsonHeadings(doc: JSONContent): WordTocHeading[] {
+  return (doc.content || []).flatMap<WordTocHeading>((n) => {
+    if (n.type === 'rawHtmlBlock') {
+      return extractHeadingsFromHtmlFragment(String(n.attrs?.raw ?? n.attrs?.html ?? n.attrs?.rawHtml ?? ''));
+    }
+    if (n.type !== 'heading') return [];
+    const level = Math.min(6, Math.max(1, Number(n.attrs?.level || 1)));
+    const text = wordInlineText(n.content);
+    return text ? [{ level, text }] : [];
+  });
+}
+
 function wordBlocks(
   parent: JSONContent, images: Map<JSONContent, ImageRun | TextRun>, diagrams: Map<JSONContent, WordDiagram>,
   softLineBreaks?: boolean, depth = 0, prefix = '', containerWidth = wordWidth, inQuote = false,
+  tocHeadings?: WordTocHeading[],
 ) {
   const quoteStyle = inQuote ? {
     shading: { type: ShadingType.CLEAR, fill: 'F4F6F9' },
@@ -1023,6 +1099,36 @@ function wordBlocks(
           spacing: { before: 240, after: 120 },
         })
       );
+    } else if (n.type === 'toc') {
+      // 文档没有标题时直接跳过，不生成空目录段。
+      if (tocHeadings?.length) {
+        const minLevel = Math.min(...tocHeadings.map((h) => h.level));
+        children.push(
+          new Paragraph({
+            indent,
+            shading: { type: ShadingType.CLEAR, fill: 'F4F6F9' },
+            border: { left: { style: BorderStyle.SINGLE, size: 18, color: '71839A' } },
+            spacing: { before: 160, after: 80, line: 340 },
+            children: [new TextRun({ text: '目录', bold: true, font: 'Microsoft YaHei', color: '334155' })],
+          })
+        );
+        for (const heading of tocHeadings) {
+          const relative = Math.max(0, Math.min(5, heading.level - minLevel));
+          children.push(
+            new Paragraph({
+              indent: { left: depth * 360 + 240 + relative * 240 },
+              spacing: { after: 60, line: 340 },
+              children: [new TextRun({
+                text: heading.text,
+                bold: relative === 0,
+                font: 'Microsoft YaHei',
+                size: 21,
+                color: '334155',
+              })],
+            })
+          );
+        }
+      }
     } else if (n.type === 'paragraph' || n.type === 'image') {
       children.push(
         new Paragraph({
@@ -1033,15 +1139,16 @@ function wordBlocks(
         })
       );
     } else if (n.type === 'rawHtmlBlock') {
-      const raw = n.attrs?.raw || n.attrs?.rawHtml || '';
+      const raw = n.attrs?.raw || n.attrs?.html || n.attrs?.rawHtml || '';
       const html = raw.startsWith('---') || (softLineBreaks !== undefined && /^\s*<details\b/i.test(raw))
         ? renderRawHtmlPreview(raw, undefined, softLineBreaks) : raw;
-      for (const [index, paragraph] of wordHtmlParagraphs(html).entries()) {
+      for (const [index, { text, bold, level }] of wordHtmlParagraphs(html, parent.type === 'doc').entries()) {
         children.push(new Paragraph({
           ...quoteStyle,
           indent,
-          children: [...(index === 0 ? marker : []), new TextRun(paragraph)],
-          spacing: { after: 140, line: 340 },
+          heading: level ? HEADING_LEVELS[level] : undefined,
+          children: [...(index === 0 ? marker : []), new TextRun({ text, bold })],
+          spacing: level ? { before: 240, after: 120 } : { after: 140, line: 340 },
         }));
       }
     } else if (n.type === 'codeBlock') {
@@ -1075,7 +1182,7 @@ function wordBlocks(
         })
       );
     } else if (n.type === 'blockquote') {
-      children.push(...wordBlocks(n, images, diagrams, softLineBreaks, depth + 1, '', containerWidth, true));
+      children.push(...wordBlocks(n, images, diagrams, softLineBreaks, depth + 1, '', containerWidth, true, tocHeadings));
     } else if (n.type === 'callout') {
       // Word 没有原生的提示框节点：先写一条加粗中文标题段落，再沿用引用块的左边框、底纹与缩进渲染内部子块。
       const title = wordCalloutTitle(n.attrs?.kind);
@@ -1088,7 +1195,7 @@ function wordBlocks(
           spacing: { before: 120, after: 80, line: 340 },
         })
       );
-      children.push(...wordBlocks(n, images, diagrams, softLineBreaks, depth + 1, '', containerWidth, true));
+      children.push(...wordBlocks(n, images, diagrams, softLineBreaks, depth + 1, '', containerWidth, true, tocHeadings));
     } else if (n.type === 'bulletList' || n.type === 'orderedList' || n.type === 'taskList') {
       (n.content || []).forEach((li, idx) => {
         const prefix =
@@ -1099,7 +1206,7 @@ function wordBlocks(
                 ? '☑ '
                 : '☐ '
               : '• ';
-        children.push(...wordBlocks(li, images, diagrams, softLineBreaks, depth + 1, prefix, containerWidth, inQuote));
+        children.push(...wordBlocks(li, images, diagrams, softLineBreaks, depth + 1, prefix, containerWidth, inQuote, tocHeadings));
       });
     } else if (n.type === 'table') {
       const rows = (n.content || []).map(
@@ -1107,7 +1214,7 @@ function wordBlocks(
           new TableRow({
             children: (row.content || []).map((cell) => {
               const cellWidth = Math.floor(available / row.content!.length) - 16;
-              const blocks = wordBlocks(cell, images, diagrams, softLineBreaks, 0, '', cellWidth);
+              const blocks = wordBlocks(cell, images, diagrams, softLineBreaks, 0, '', cellWidth, false, tocHeadings);
               return new TableCell({
                 shading: rIdx === 0 ? { type: ShadingType.CLEAR, fill: 'EFF6FF' } : undefined,
                 children: blocks.length ? blocks : [new Paragraph('')],
@@ -1159,6 +1266,19 @@ const taskListCss = `
   ul[data-type="taskList"] > li > div > .task-body > p { margin: 0; }
   ul[data-type="taskList"] > li > div > .task-body { display: block; }
   ul[data-type="taskList"] > li[data-checked="true"] > div > .task-body { text-decoration: line-through; color: #64748b; }`;
+
+const tocCss = `
+  .md-toc { margin: 18px 0 22px; padding: 12px 16px 14px; border: 1px solid #e5e9f0; border-radius: 8px; background: #f7f9fc; break-inside: auto; }
+  .md-toc-title { margin: 0 0 6px; font-size: 0.9em; font-weight: 700; letter-spacing: 0.08em; color: #475569; break-after: avoid; page-break-after: avoid; }
+  .md-toc-list { list-style: none; margin: 0; padding-left: 0; }
+  .md-toc-item { list-style: none; margin: 3px 0; padding-left: 0; font-size: 0.92em; line-height: 1.7; overflow-wrap: anywhere; break-inside: avoid; page-break-inside: avoid; }
+  .md-toc-item[data-depth="1"] { padding-left: 1.15em; }
+  .md-toc-item[data-depth="2"] { padding-left: 2.3em; }
+  .md-toc-item[data-depth="3"] { padding-left: 3.45em; }
+  .md-toc-item[data-depth="4"] { padding-left: 4.6em; }
+  .md-toc-item[data-depth="5"] { padding-left: 5.75em; }
+  .md-toc-link, .md-toc-text { color: #334155; text-decoration: none; }
+  .md-toc-link:hover { color: #1d4ed8; text-decoration: underline; text-underline-offset: 2px; }`;
 
 const lightHljsCss = `
   /* 浅色语法高亮 */
@@ -1294,6 +1414,7 @@ async function renderStandaloneHtmlReport(
   th, td { border: 1px solid #dce2ec; padding: 8px 12px; text-align: left; }
   th { background: #f6f8fb; }
   ${taskListCss}
+  ${tocCss}
   img { max-width: 100%; border-radius: 6px; }
   p.blue-img-row img { display: inline-block; vertical-align: middle; width: auto; height: auto; max-height: 28px; margin: 0 3px 4px 0; }
   figure.blue-diagram { background: white; text-align: center; margin: 1em 0; max-width: 100%; overflow-x: auto; }
@@ -1576,6 +1697,7 @@ async function renderPrintHtmlReport(
     host.querySelectorAll('[contenteditable]').forEach((el) => el.removeAttribute('contenteditable'));
   }
   if (useMarkdown) host.innerHTML = markdownToCleanHtml(markdown, { renderMath: true, softLineBreaks, decorateTasks: true, highlightCode: true });
+  else assignDomHeadingIdsAndRewriteAnchors(host, { rewriteLinks: true, tocMode: 'linked' });
   await embedDiagramSvgs(host, 'print', Date.now());
   host.querySelectorAll<HTMLElement>('table, col, th, td').forEach((el) => {
     const isCell = el.tagName === 'TH' || el.tagName === 'TD';
@@ -1684,6 +1806,7 @@ async function renderPrintHtmlReport(
   li { margin: 0.22em 0; }
   li > p { margin: 0.15em 0; }
   ${taskListCss}
+  ${tocCss}
   hr { border: 0; border-top: 1px solid #d4dbe4; margin: 1.4em 0; }
   img { max-width: 100%; height: auto; border-radius: 6px; break-inside: avoid; }
   /* 编辑器装饰类对应的打印样式：居中区域、图片包装与徽章横排 */

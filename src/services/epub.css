@@ -13,3 +13,13 @@ th,td { padding: .25em; border: thin solid currentColor; word-wrap: break-word; 
 .tasks { list-style: none; padding-left: 1em; }
 .note { font-size: .9em; }
 sup { font-size: .8em; }
+.md-toc { margin: 1em 0 1.4em; padding: .55em .9em; border: thin solid currentColor; border-radius: .3em; }
+.md-toc-title { font-weight: bold; margin-bottom: .35em; break-after: avoid; }
+.md-toc-list { list-style: none; margin: 0; padding-left: 0; }
+.md-toc-item { margin: .2em 0; line-height: 1.5; break-inside: avoid; }
+.md-toc-item[data-depth="1"] { padding-left: 1.1em; }
+.md-toc-item[data-depth="2"] { padding-left: 2.2em; }
+.md-toc-item[data-depth="3"] { padding-left: 3.3em; }
+.md-toc-item[data-depth="4"] { padding-left: 4.4em; }
+.md-toc-item[data-depth="5"] { padding-left: 5.5em; }
+.md-toc-link { text-decoration: none; }

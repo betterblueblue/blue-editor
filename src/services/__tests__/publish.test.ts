@@ -10,7 +10,7 @@ vi.mock('../bridge', () => ({
 import { bridge, resolveLocalFilePath } from '../bridge';
 import { migrateSkinId } from '../../styles/skins';
 import { createBlueEditor } from '../../editor/createEditor';
-import { editorJsonToMarkdown, renderSplitPreview } from '../markdown';
+import { editorJsonToMarkdown, markdownToCleanHtml, renderSplitPreview } from '../markdown';
 import { unzipSync, strFromU8 } from 'fflate';
 import {
   buildPlatformArticle,
@@ -1474,5 +1474,385 @@ describe('Word 导出解析器生命周期与旧行为回归', () => {
     } finally {
       vi.unstubAllGlobals();
     }
+  });
+});
+
+
+describe('目录与页内锚点导出', () => {
+  const parseHtml = (html: string) => new DOMParser().parseFromString(html, 'text/html').body;
+
+  it('单文件 HTML 展开可点击目录、补齐标题 id 并修正手写页内链接', async () => {
+    const md = [
+      '[TOC]',
+      '',
+      '# 小结',
+      '',
+      '## 小结',
+      '',
+      '### Hello，世界！',
+      '',
+      '<a id="intro"></a>',
+      '',
+      '正文 [第二个小结](#小结-1) 与 [旧写法](#HELLO世界) 和 [手写锚点](#intro)。',
+    ].join('\n');
+    const html = await buildStandaloneHtml('文档', md, null);
+    const body = parseHtml(html);
+    const nav = body.querySelector('nav.md-toc');
+    expect(nav).not.toBeNull();
+    expect(nav!.querySelector('.md-toc-title')?.textContent).toBe('目录');
+    expect([...nav!.querySelectorAll('a.md-toc-link')].map(a => [a.textContent, a.getAttribute('href')])).toEqual([
+      ['小结', '#小结'],
+      ['小结', '#小结-1'],
+      ['Hello，世界！', '#hello-世界'],
+    ]);
+    expect(nav!.querySelectorAll('li.md-toc-item')).toHaveLength(3);
+    expect([...nav!.querySelectorAll('li.md-toc-item')].map(el => el.getAttribute('data-depth'))).toEqual(['0', '1', '2']);
+    const headingIds = [...body.querySelectorAll('h1,h2,h3')].map(h => h.id);
+    expect(headingIds).toEqual(['小结', '小结-1', 'hello-世界']);
+    expect(new Set(headingIds).size).toBe(headingIds.length);
+    expect(body.querySelector('a#intro, [id="intro"]')?.getAttribute('id')).toBe('intro');
+    const paragraphLinks = [...body.querySelectorAll('p a')].map(a => a.getAttribute('href'));
+    expect(paragraphLinks).toEqual(['#小结-1', '#hello-世界', '#intro']);
+    expect(body.textContent).not.toContain('[TOC]');
+    expect(html).toContain('.md-toc-item[data-depth="1"]');
+    expect(html).toContain('.md-toc-link:hover');
+    expect(html).toContain('background: #f7f9fc');
+  });
+
+  it('单文件 HTML 保留手写标题 id，不与自动编号冲突', async () => {
+    const html = await buildStandaloneHtml('文档', '[TOC]\n\n<h2 id="小结">手写标题</h2>\n\n# 小结\n\n[跳到手写](#小结)', null);
+    const body = parseHtml(html);
+    const ids = [...body.querySelectorAll('h1,h2')].map(h => h.id);
+    expect(ids).toEqual(['小结', '小结-1']);
+    expect(new Set(ids).size).toBe(2);
+    expect(decodeURIComponent(body.querySelector('p a')?.getAttribute('href') || '')).toBe('#小结');
+    expect([...body.querySelectorAll('nav.md-toc a')].map(a => a.getAttribute('href'))).toEqual(['#小结', '#小结-1']);
+  });
+
+  it('单文件 HTML 没有标题时隐藏目录，不留下空目录或裸标记', async () => {
+    const html = await buildStandaloneHtml('文档', '[TOC]\n\n只有正文', null);
+    const body = parseHtml(html);
+    expect(body.querySelector('.md-toc')).toBeNull();
+    expect(html).not.toContain('[TOC]');
+    expect(body.textContent).toContain('只有正文');
+  });
+
+  it('打印稿克隆编辑区时与源码兜底路径一致地展开目录并保留可点链接', async () => {
+    const md = '[TOC]\n\n# 小结\n\n## Hello，世界！\n\n[跳到世界](#HELLO世界)';
+    const editor = document.createElement('div');
+    editor.innerHTML = markdownToCleanHtml(md, { tocMode: 'placeholder' });
+    expect(editor.querySelector('div[data-type="toc"]')).not.toBeNull();
+    expect(editor.querySelector('h1')?.hasAttribute('id')).toBe(false);
+
+    const fromDom = await buildPrintHtml('文档', md, null, editor);
+    const fromMd = await buildPrintHtml('文档', md, null);
+    const domBody = parseHtml(fromDom);
+    const mdBody = parseHtml(fromMd);
+    for (const [body, html] of [[domBody, fromDom], [mdBody, fromMd]] as const) {
+      expect(body.querySelector('div[data-type="toc"]')).toBeNull();
+      const nav = body.querySelector('nav.md-toc');
+      expect(nav).not.toBeNull();
+      expect(nav!.querySelector('.md-toc-title')?.textContent).toBe('目录');
+      expect([...nav!.querySelectorAll('a.md-toc-link')].map(a => [a.textContent, a.getAttribute('href')])).toEqual([
+        ['小结', '#小结'],
+        ['Hello，世界！', '#hello-世界'],
+      ]);
+      expect([...body.querySelectorAll('h1,h2')].map(h => h.id)).toEqual(['小结', 'hello-世界']);
+      expect(body.querySelector('p a')?.getAttribute('href')).toBe('#hello-世界');
+      expect(html).toContain('.md-toc-item[data-depth="1"]');
+      expect(html).toContain('.md-toc-item { list-style: none;');
+    }
+    expect(domBody.querySelector('nav.md-toc')!.outerHTML).toBe(mdBody.querySelector('nav.md-toc')!.outerHTML);
+    expect(domBody.querySelector('h1')!.outerHTML).toBe(mdBody.querySelector('h1')!.outerHTML);
+    expect([...domBody.querySelectorAll('h1,h2')].map(h => h.outerHTML)).toEqual([...mdBody.querySelectorAll('h1,h2')].map(h => h.outerHTML));
+  });
+
+  it('打印稿克隆路径在没有标题时移除目录占位，源码路径同样不留空目录', async () => {
+    const md = '[TOC]\n\n正文';
+    const editor = document.createElement('div');
+    editor.innerHTML = '<div data-type="toc" data-raw="[TOC]"></div><p>正文</p>';
+    for (const html of [await buildPrintHtml('文档', md, null, editor), await buildPrintHtml('文档', md, null)]) {
+      const body = parseHtml(html);
+      expect(body.querySelector('.md-toc')).toBeNull();
+      expect(body.querySelector('div[data-type="toc"]')).toBeNull();
+      expect(body.textContent).not.toContain('[TOC]');
+      expect(body.textContent).toContain('正文');
+    }
+  });
+
+  it.each([['wechat', 'blue'], ['zhihu', 'simple'], ['juejin', 'tech']] as const)(
+    '%s 复制展开静态目录并注入内联缩进样式，没有 # 死链', (platform, theme) => {
+      const md = '[TOC]\n\n# 一级\n\n## 二级\n\n### 三级\n\n正文';
+      const { html, plain } = buildPlatformHtml(md, platform, theme);
+      const host = document.createElement('div');
+      host.innerHTML = html;
+      expect(html).not.toContain('href="#');
+      expect(host.querySelector('a')).toBeNull();
+      const nav = host.querySelector('nav')!;
+      expect(nav).not.toBeNull();
+      expect(nav.className).toBe('');
+      expect(nav.getAttribute('style')).toMatch(/background/);
+      expect(nav.getAttribute('style')).toMatch(/border/);
+      const items = [...nav.querySelectorAll('li')];
+      expect(items.map(li => li.textContent)).toEqual(['一级', '二级', '三级']);
+      expect(items.map(li => li.style.paddingLeft)).toEqual(['0px', '16px', '32px']);
+      expect(items.every(li => li.style.lineHeight === '1.7')).toBe(true);
+      expect(nav.textContent).toContain('目录');
+      expect(plain).toContain('目录');
+      expect(plain).not.toContain('[TOC]');
+    },
+  );
+
+  it('Word 导出把目录展开成加粗目录标题与阶梯缩进的标题条目', async () => {
+    const md = '[TOC]\n\n# 总标题\n\n## 第一节\n\n### 小节\n\n正文段落';
+    const files = unzipSync(await exportDocxBytes(md));
+    const xml = strFromU8(files['word/document.xml']);
+    const doc = new DOMParser().parseFromString(xml, 'application/xml');
+    const rows = [...doc.getElementsByTagName('w:p')].map(p => ({
+      text: p.textContent || '',
+      bold: [...p.getElementsByTagName('w:b')].some(b => b.getAttribute('w:val') !== 'false'),
+      left: Number(p.getElementsByTagName('w:ind')[0]?.getAttribute('w:left') || 0),
+    }));
+    const title = rows.find(r => r.text === '目录');
+    expect(title).toBeDefined();
+    expect(title!.bold).toBe(true);
+    const items = rows.filter(r => ['总标题', '第一节', '小节'].includes(r.text) && r.left > 0);
+    expect(items.map(r => r.text)).toEqual(['总标题', '第一节', '小节']);
+    expect(items.map(r => r.left)).toEqual([240, 480, 720]);
+    expect(rows.filter(r => r.text === '总标题')).toHaveLength(2);
+    expect(rows.some(r => r.text === '正文段落')).toBe(true);
+    expect(xml).not.toContain('[TOC]');
+  });
+
+  it('Word 导出没有标题时不输出空目录，编辑器 JSON 的目录节点也能读取顶层标题', async () => {
+    const emptyXml = strFromU8(unzipSync(await exportDocxBytes('[TOC]\n\n只有正文'))['word/document.xml']);
+    const emptyDoc = new DOMParser().parseFromString(emptyXml, 'application/xml');
+    const emptyTexts = [...emptyDoc.getElementsByTagName('w:p')].map(p => p.textContent);
+    expect(emptyTexts).toContain('只有正文');
+    expect(emptyTexts.join('')).not.toContain('目录');
+    expect(emptyTexts.join('')).not.toContain('[TOC]');
+
+    const doc: JSONContent = {
+      type: 'doc',
+      content: [
+        { type: 'toc' },
+        { type: 'heading', attrs: { level: 1 }, content: [{ type: 'text', text: '甲' }] },
+        { type: 'heading', attrs: { level: 2 }, content: [{ type: 'text', text: '乙' }] },
+        { type: 'paragraph', content: [{ type: 'text', text: '正文' }] },
+      ],
+    };
+    const jsonFiles = unzipSync(await exportDocxBytes(doc));
+    const jsonDoc = new DOMParser().parseFromString(strFromU8(jsonFiles['word/document.xml']), 'application/xml');
+    const jsonRows = [...jsonDoc.getElementsByTagName('w:p')].map(p => ({
+      text: p.textContent || '',
+      left: Number(p.getElementsByTagName('w:ind')[0]?.getAttribute('w:left') || 0),
+    }));
+    expect(jsonRows.find(r => r.text === '目录')).toBeDefined();
+    expect(jsonRows.filter(r => r.left > 0).map(r => [r.text, r.left])).toEqual([['甲', 240], ['乙', 480]]);
+  });
+});
+
+describe('导出回归：页内锚点解包、KaTeX 打印克隆与目录层级', () => {
+  const parseHtml = (html: string) => new DOMParser().parseFromString(html, 'text/html').body;
+  const tocLinkTexts = (body: Element) =>
+    [...body.querySelectorAll('nav.md-toc a.md-toc-link')].map(a => a.textContent);
+
+  it.each(['wechat', 'zhihu', 'juejin'] as const)(
+    '%s 复制时将正文页内锚点链接解包为纯内容并保留行内格式，外链沿用原有处理', (platform) => {
+      const md = [
+        '# 甲',
+        '',
+        '[跳到**乙**](#乙) 与 [看*斜体*和`代码`](#乙)',
+        '',
+        '# 乙',
+        '',
+        '[外链](https://example.com)',
+      ].join('\n');
+      const result = buildPlatformHtml(md, platform, 'blue');
+      expect(result.html).not.toContain('href="#');
+      const body = parseHtml(result.html);
+      expect(body.textContent).toContain('跳到乙');
+      expect(body.querySelector('strong')?.textContent).toBe('乙');
+      expect(body.querySelector('em')?.textContent).toBe('斜体');
+      expect(body.querySelector('code')?.textContent).toBe('代码');
+      if (platform === 'wechat') {
+        expect(result.refCount).toBe(1);
+        expect(body.querySelector('a')).toBeNull();
+        expect(body.textContent).toContain('[1] https://example.com');
+      } else {
+        expect(result.refCount).toBe(0);
+        expect(body.querySelector('a')?.getAttribute('href')).toBe('https://example.com');
+      }
+    },
+  );
+
+  async function exportPages(md: string) {
+    const div = () => document.createElement('div');
+    const host = createBlueEditor({
+      element: div(), scrollContainer: div(), slashMenuEl: div(), tableBarEl: div(), bubbleBarEl: div(),
+      getDocPath: () => null, isTypewriter: () => false, isFocusMode: () => false, getSoftLineBreaks: () => true,
+      onChange: vi.fn(), onSelectionChange: vi.fn(), onOpenCard: vi.fn(), onOpenLink: vi.fn(), onToast: vi.fn(),
+    });
+    try {
+      host.setMarkdown(md);
+      const pages = [await buildStandaloneHtml('文档', md, null, true), await buildPrintHtml('文档', md, null, null, true),
+        await buildPrintHtml('文档', md, null, host.editor.view.dom, true)].map(parseHtml);
+      return { pages, json: host.editor.getJSON() };
+    } finally { host.destroy(); }
+  }
+
+  it.each([
+    ['`起始\n[toc]\n结束`', 'p > code', '起始 [toc] 结束'],
+    ['[开头\n[toc]\n结束](https://example.org)', 'p > a[href="https://example.org"]', '开头[toc]结束'],
+    ['[toc]\n===\n\n[toc]: https://example.org', 'h1 > a[href="https://example.org"]', 'toc'],
+  ])('单文件、源码打印和真实编辑器打印保留完整代码或链接 %s', async (md, selector, text) => {
+    for (const body of (await exportPages(md)).pages) {
+      expect(body.querySelector('nav.md-toc')).toBeNull();
+      expect(body.querySelectorAll(selector)).toHaveLength(1);
+      expect(body.querySelector(selector)?.textContent).toBe(text);
+    }
+  });
+
+  it('手写标题和重名标题在网页、两种打印稿和两种 Word 输入中顺序一致', async () => {
+    const md = '[TOC]\n\n<h2 id="intro">手写</h2>\n\n# Intro\n\n第一\n\n# Intro\n\n第二';
+    const { pages, json } = await exportPages(md);
+    const ids = ['intro', 'intro-1', 'intro-2'];
+    for (const body of pages) {
+      expect(tocLinkTexts(body)).toEqual(['手写', 'Intro', 'Intro']);
+      expect([...body.querySelectorAll('h1,h2')].map(h => h.id)).toEqual(ids);
+      expect([...body.querySelectorAll('nav.md-toc a')].map(a => a.getAttribute('href'))).toEqual(ids.map(id => '#' + id));
+    }
+    for (const input of [md, json]) {
+      const xml = strFromU8(unzipSync(await exportDocxBytes(input))['word/document.xml']);
+      const rows = [...new DOMParser().parseFromString(xml, 'application/xml').getElementsByTagName('w:p')];
+      expect(rows.slice(0, 4).map(row => row.textContent)).toEqual(['目录', '手写', 'Intro', 'Intro']);
+      expect(rows.flatMap(row => [...row.getElementsByTagName('w:pStyle')].map(style =>
+        [row.textContent, style.getAttribute('w:val')]))).toEqual([
+        ['手写', 'Heading2'], ['Intro', 'Heading1'], ['Intro', 'Heading1'],
+      ]);
+    }
+  });
+
+  it('Word 在同一个 HTML 块中保留各级标题，正文和引用里的标题仍是普通段落', async () => {
+    const md = '<p>开头</p>\n' + [1, 2, 3, 4, 5, 6].map(i => `<h${i}>标题${i}</h${i}>`).join('\n') +
+      '\n<blockquote><h2>引用</h2></blockquote>\n<p>结尾</p>';
+    const xml = strFromU8(unzipSync(await exportDocxBytes(md))['word/document.xml']);
+    const rows = [...new DOMParser().parseFromString(xml, 'application/xml').getElementsByTagName('w:p')];
+    expect(rows.map(row => [row.textContent, row.getElementsByTagName('w:pStyle')[0]?.getAttribute('w:val')]))
+      .toEqual([['开头', undefined], ...[1, 2, 3, 4, 5, 6].map(i => [`标题${i}`, `Heading${i}`]),
+        ['引用', undefined], ['结尾', undefined]]);
+  });
+
+  it('折叠块中的 [toc] 在单文件和两种打印稿里都保留为正文', async () => {
+    const md = '<details>\n<summary>折叠</summary>\n\n[toc]\n\n</details>\n\n# 顶层';
+    for (const body of (await exportPages(md)).pages) {
+      expect(body.querySelector('details p')?.textContent).toBe('[toc]');
+      expect(body.querySelector('nav.md-toc,[data-type="toc"]')).toBeNull();
+    }
+  });
+
+  it.each(['id', 'name'])('单文件和两种打印稿都给手写 a[%s] 留出 intro', async attr => {
+    const md = `[TOC]\n\n<a ${attr}="intro"></a>\n\n# Intro\n\n[跳](#intro)`;
+    for (const body of (await exportPages(md)).pages) {
+      expect(body.querySelector(`a[${attr}="intro"]`)).not.toBeNull();
+      expect(body.querySelector('h1')?.id).toBe('intro-1');
+      expect(body.querySelector('nav a')?.getAttribute('href')).toBe('#intro-1');
+      expect(body.querySelector('p a')?.getAttribute('href')).toBe('#intro');
+    }
+  });
+
+  it.each([1, 2])('单文件和两种打印稿中 %i 个折叠块都不占用正文标题 ID', async count => {
+    const details = '<details>\n<summary>折叠</summary>\n\n# Intro\n\n</details>\n\n';
+    const md = details.repeat(count) + '[TOC]\n\n# Intro\n\n[跳](#intro)';
+    for (const body of (await exportPages(md)).pages) {
+      expect(body.querySelectorAll('details h1')).toHaveLength(count);
+      expect(body.querySelector('details h1[id],details nav')).toBeNull();
+      expect(body.querySelectorAll('[id="intro"]')).toHaveLength(1);
+      expect(body.querySelector('h1#intro')?.closest('details')).toBeNull();
+      expect(tocLinkTexts(body)).toEqual(['Intro']);
+      expect([...body.querySelectorAll('a[href]')].map(a => a.getAttribute('href'))).toEqual(['#intro', '#intro']);
+    }
+  });
+
+  it('H2 真实 KaTeX 打印克隆按 LaTeX 源码生成标题 id 与目录文字', async () => {
+    const inlineKatex = (latex: string) =>
+      `<span data-type="math-inline" data-latex="${latex}"><span class="katex"><span class="katex-mathml"><math><semantics><mi>${latex}</mi><annotation>${latex}</annotation></semantics></math></span><span class="katex-html">${latex}</span></span></span>`;
+    const editor = document.createElement('div');
+    editor.innerHTML =
+      '<div data-type="toc" data-raw="[TOC]"></div>' +
+      `<h1>${inlineKatex('x')}</h1>` +
+      `<h1>三 ${inlineKatex('a+b')} 次</h1>`;
+    const html = await buildPrintHtml('文档', '', null, editor);
+    const body = parseHtml(html);
+    expect([...body.querySelectorAll('h1')].map(h => h.id)).toEqual(['x', '三-a-b-次']);
+    const links = [...body.querySelectorAll('nav.md-toc a.md-toc-link')];
+    expect(links.map(a => a.textContent)).toEqual(['x', '三 a+b 次']);
+    expect(links.map(a => a.getAttribute('href'))).toEqual(['#x', '#三-a-b-次']);
+  });
+
+  it('H6 单文件 HTML、打印与 Word（Markdown/JSON）都不收录列表和折叠块内的嵌套标题', async () => {
+    const md = [
+      '[TOC]',
+      '',
+      '- # 嵌套',
+      '',
+      '# 顶层',
+      '',
+      '<details>',
+      '<summary>折叠</summary>',
+      '',
+      '# 折叠内标题',
+      '',
+      '</details>',
+    ].join('\n');
+
+    const standalone = parseHtml(await buildStandaloneHtml('文档', md, null));
+    expect(tocLinkTexts(standalone)).toEqual(['顶层']);
+    expect(standalone.querySelector('li > h1')?.textContent).toBe('嵌套');
+    expect(standalone.querySelector('details h1')?.textContent).toBe('折叠内标题');
+
+    const print = parseHtml(await buildPrintHtml('文档', md, null));
+    expect(tocLinkTexts(print)).toEqual(['顶层']);
+    expect(print.querySelector('details h1')?.textContent).toBe('折叠内标题');
+
+    const editor = document.createElement('div');
+    editor.innerHTML = markdownToCleanHtml(md, { tocMode: 'placeholder' });
+    const printClone = parseHtml(await buildPrintHtml('文档', md, null, editor));
+    expect(tocLinkTexts(printClone)).toEqual(['顶层']);
+    expect(printClone.querySelector('details h1')?.textContent).toBe('折叠内标题');
+
+    const mdRows = [...new DOMParser().parseFromString(
+      strFromU8(unzipSync(await exportDocxBytes(md))['word/document.xml']), 'application/xml',
+    ).getElementsByTagName('w:p')].map(p => p.textContent || '');
+    expect(mdRows).toContain('目录');
+    expect(mdRows.filter(text => text === '顶层')).toHaveLength(2);
+    expect(mdRows.filter(text => text.includes('嵌套'))).toHaveLength(1);
+    expect(mdRows.filter(text => text.includes('折叠内标题'))).toHaveLength(1);
+
+    const jsonDoc: JSONContent = {
+      type: 'doc',
+      content: [
+        { type: 'toc' },
+        {
+          type: 'bulletList',
+          content: [{
+            type: 'listItem',
+            content: [
+              { type: 'paragraph' },
+              { type: 'heading', attrs: { level: 1 }, content: [{ type: 'text', text: '嵌套' }] },
+            ],
+          }],
+        },
+        { type: 'heading', attrs: { level: 1 }, content: [{ type: 'text', text: '顶层' }] },
+        { type: 'rawHtmlBlock', attrs: { raw: '<details>\n<summary>折叠</summary>\n\n<h1>折叠内标题</h1>\n\n</details>' } },
+      ],
+    };
+    const jsonRows = [...new DOMParser().parseFromString(
+      strFromU8(unzipSync(await exportDocxBytes(jsonDoc))['word/document.xml']), 'application/xml',
+    ).getElementsByTagName('w:p')].map(p => p.textContent || '');
+    expect(jsonRows).toContain('目录');
+    expect(jsonRows.filter(text => text === '顶层')).toHaveLength(2);
+    expect(jsonRows.filter(text => text.includes('嵌套'))).toHaveLength(1);
+    expect(jsonRows.filter(text => text.includes('折叠内标题'))).toHaveLength(1);
   });
 });

@@ -587,3 +587,92 @@ describe('EPUB 预算与边界', () => {
     await expect(exportEpubBytes(exportInput(markdown))).rejects.toThrow('分篇导出');
   }, 30_000);
 });
+
+describe('EPUB 正文目录', () => {
+  it('正文 [TOC] 展开为指向真实 h 锚点的合法 XHTML 导航', async () => {
+    const md = '# 第一章\n\n[TOC]\n\n正文\n\n## 小节\n\n更多正文';
+    const files = unpack((await exportEpubBytes(exportInput(md))).bytes);
+    const chapter = xmlOf(files, chapterPaths(files)[0]);
+    const nav = chapter.getElementsByTagName('nav')[0];
+    expect(nav).toBeDefined();
+    expect(nav.getAttribute('class')).toBe('md-toc');
+    expect(nav.getAttribute('aria-label')).toBe('目录');
+    expect(nav.textContent).toContain('目录');
+    const links = [...nav.getElementsByTagName('a')];
+    expect(links.map(a => a.textContent)).toEqual(['第一章', '小节']);
+    expect(links.map(a => a.getAttribute('href'))).toEqual(['#h0001', '#h0002']);
+    for (const id of ['h0001', 'h0002']) expect(chapter.querySelector(`[id="${id}"]`)).not.toBeNull();
+    const ul = nav.getElementsByTagName('ul')[0];
+    expect([...ul.children].map(li => li.getAttribute('data-depth'))).toEqual(['0', '1']);
+    expect(chapter.documentElement.textContent).not.toContain('[TOC]');
+    expect(navLabels(files)).toEqual(['第一章', '小节']);
+    expect(navHrefs(files)).toEqual(['chapter-001.xhtml#h0001', 'chapter-001.xhtml#h0002']);
+    expect(textOf(files, 'OEBPS/style.css')).toContain('.md-toc-item[data-depth="1"]');
+  });
+
+  it('跨章目录链接重写为带章节文件名的地址', async () => {
+    const long = '正'.repeat(650);
+    const md = `[TOC]\n\n# 甲\n\n${long}\n\n# 乙\n\n${long}`;
+    const files = unpack((await exportEpubBytes(exportInput(md))).bytes);
+    expect(chapterPaths(files)).toEqual(['OEBPS/chapter-001.xhtml', 'OEBPS/chapter-002.xhtml']);
+    const ch1 = xmlOf(files, 'OEBPS/chapter-001.xhtml');
+    const ch2 = xmlOf(files, 'OEBPS/chapter-002.xhtml');
+    const links = [...ch1.getElementsByTagName('nav')[0].getElementsByTagName('a')];
+    expect(links.map(a => [a.textContent, a.getAttribute('href')])).toEqual([
+      ['甲', '#h0001'], ['乙', 'chapter-002.xhtml#h0002'],
+    ]);
+    expect(ch1.querySelector('[id="h0001"]')).not.toBeNull();
+    expect(ch2.querySelector('[id="h0002"]')).not.toBeNull();
+  });
+
+  it.each([false, true])('正文手写锚点优先于自动标题锚点，目录链接仍指向真实标题（带目录：%s）', async (withToc) => {
+    const md = `# 甲\n\n${withToc ? '[TOC]\n\n' : ''}[自定义](#h0001)\n\n<h2 id="h0001">乙</h2>`;
+    const files = unpack((await exportEpubBytes(exportInput(md))).bytes);
+    const chapter = xmlOf(files, chapterPaths(files)[0]);
+    expect(chapter.querySelector('h1')?.getAttribute('id')).toBe('h0001');
+    expect(chapter.querySelector('h2')?.getAttribute('id')).toBe('h0002');
+    expect(chapter.querySelector('h2')?.textContent).toBe('乙');
+    const custom = [...chapter.getElementsByTagName('a')].find(a => a.textContent === '自定义');
+    expect(custom?.getAttribute('href')).toBe('#h0002');
+    const nav = chapter.getElementsByTagName('nav')[0];
+    if (withToc) {
+      expect(nav).toBeDefined();
+      expect([...nav.getElementsByTagName('a')].map(a => [a.textContent, a.getAttribute('href')])).toEqual([
+        ['甲', '#h0001'], ['乙', '#h0002'],
+      ]);
+      expect(chapter.querySelector('[id="h0001"]')?.textContent).toBe('甲');
+      expect(chapter.querySelector('[id="h0002"]')?.textContent).toBe('乙');
+    } else {
+      expect(nav).toBeUndefined();
+    }
+  });
+
+  it.each([false, true])('正文 #h0001 仍指向同名标题，自动编号只用于目录（带目录：%s）', async withToc => {
+    const md = (withToc ? '[TOC]\n\n' : '') + '# 甲\n\n[跳](#h0001)\n\n# h0001';
+    const files = unpack((await exportEpubBytes(exportInput(md))).bytes);
+    const chapter = xmlOf(files, chapterPaths(files)[0]);
+    expect(chapter.querySelector('[id="h0002"]')?.textContent).toBe('h0001');
+    const links = [...chapter.getElementsByTagName('a')];
+    expect(links.find(a => a.textContent === '跳')?.getAttribute('href')).toBe('#h0002');
+    expect(links.filter(a => a.classList.contains('md-toc-link')).map(a => a.getAttribute('href')))
+      .toEqual(withToc ? ['#h0001', '#h0002'] : []);
+  });
+
+  it('展开折叠块后 [toc] 仍是普通文字', async () => {
+    const md = '<details>\n<summary>折叠</summary>\n\n[toc]\n\n</details>\n\n# 顶层';
+    const files = unpack((await exportEpubBytes(exportInput(md))).bytes);
+    const chapter = xmlOf(files, chapterPaths(files)[0]);
+    expect(chapter.documentElement.textContent).toContain('[toc]');
+    expect(chapter.getElementsByTagName('nav')).toHaveLength(0);
+  });
+
+  it('无标题文档移除目录占位并保持正文完整', async () => {
+    const files = unpack((await exportEpubBytes(exportInput('[TOC]\n\n只有正文段落'))).bytes);
+    const chapter = xmlOf(files, chapterPaths(files)[0]);
+    expect(chapter.getElementsByTagName('nav')).toHaveLength(0);
+    expect(chapter.querySelector('.md-toc, [data-type="toc"], [data-epub-toc]')).toBeNull();
+    expect(chapter.documentElement.textContent).toContain('只有正文段落');
+    expect(chapter.documentElement.textContent).not.toContain('[TOC]');
+    expect(chapter.documentElement.textContent).not.toContain('目录');
+  });
+});

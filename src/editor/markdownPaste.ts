@@ -7,6 +7,7 @@ import type { EditorView } from '@tiptap/pm/view';
 import MarkdownIt from 'markdown-it';
 import { normalizeReference } from 'markdown-it/lib/common/utils.mjs';
 import { markdownToEditorHtml } from '../services/markdown';
+import { normalizeTocRaw } from '../services/toc';
 import { withImageValidationScope } from '../services/htmlSanitizer';
 import { inTableCell } from './mermaidInsert';
 
@@ -15,6 +16,19 @@ const block = /^ {0,3}(?:#{1,6}[ \t]+|`{3,}|~{3,}|(?:>|[-*+]|\d{1,9}[.)])[ \t]+|
 const definition = /^[ \t]*(?:(?:>|(?:[-*+]|\d{1,9}[.)])(?=[ \t]))[ \t]*)*(\[([^\]\r\n]+)\]:[^\r\n]*)$/m;
 const setext = /^ {0,3}\S[^\r\n]*\r?\n {0,3}=+[ \t]*$/m;
 const divider = /^ {0,3}(?:\|[ \t]*:?-+:?[ \t]*\|[ \t]*|\|?[ \t]*:?-+:?[ \t]*(?:\|[ \t]*:?-+:?[ \t]*)+(?:\|[ \t]*)?)$/m;
+// 单独一行 [TOC] / [toc]；[toc]: 后面跟地址的引用定义不算目录标记。
+const tocLine = /^[ \t]{0,3}\[toc\][ \t]*\r?$/im;
+const standaloneToc = /^[ \t]*\[toc\][ \t]*$/i;
+const nestedPasteContainers = new Set(['blockquote', 'callout', 'listItem', 'taskItem', 'tableCell', 'tableHeader']);
+
+/** 当前光标是否位于非顶层嵌套块容器内，粘贴目录标记时需要避免生成嵌套目录节点 */
+export function inNestedBlockContainer(pos: ResolvedPos): boolean {
+  if (pos.depth <= 1) return false;
+  for (let depth = pos.depth; depth >= 1; depth--) {
+    if (nestedPasteContainers.has(pos.node(depth).type.name)) return true;
+  }
+  return false;
+}
 const bold = /(?<!\\)\*\*(?!\s)[^*\r\n]+(?<!\s)\*\*|(?<![\\\w])__(?!\s)[^_\r\n]+(?<!\s)__(?!\w)/;
 const emphasis = /(?<![\\*\w])\*(?![\s*])[^*\r\n]+(?<!\s)\*(?![\w*])|(?<!\\)~~(?!\s)[^~\r\n]+(?<!\s)~~/;
 const inline = /(?<!\\)(?:`[^`\r\n]+`|\[[^\[\]\r\n]*\]\([^\[\r\n)]*\)|\\\([^\r\n]+?\\\)|\$(?!\s)[^$\r\n]+(?<!\s)\$(?!\d))/;
@@ -22,7 +36,7 @@ const inline = /(?<!\\)(?:`[^`\r\n]+`|\[[^\[\]\r\n]*\]\([^\[\r\n)]*\)|\\\([^\r\n
 export function looksLikeMarkdown(text: string): boolean {
   // 单独的网址交给链接扩展，选中文字后粘贴网址仍能直接加链接。
   if (/^(?:[a-z][\w+.-]*:\/\/|www\.)\S+$/i.test(text.trim())) return false;
-  return block.test(text) || definition.test(text) || setext.test(text) || divider.test(text) || bold.test(text) || emphasis.test(text) || inline.test(text);
+  return block.test(text) || definition.test(text) || setext.test(text) || divider.test(text) || tocLine.test(text) || bold.test(text) || emphasis.test(text) || inline.test(text);
 }
 
 // 只有明确标出编程语言时，才交给 TipTap 的 VS Code 插件生成代码块。
@@ -189,15 +203,27 @@ export function editorMarkdownHtml(text: string): string {
   return template.innerHTML;
 }
 
+// 嵌套容器里的目录节点无法通过 Markdown 重新解析成节点，统一降级成普通段落文字。
+function demoteNestedToc(root: ParentNode): void {
+  root.querySelectorAll('div[data-type="toc"], nav[data-type="toc"]').forEach(el => {
+    const raw = normalizeTocRaw(el.getAttribute('data-raw') || el.textContent);
+    const paragraph = document.createElement('p');
+    paragraph.textContent = raw;
+    el.replaceWith(paragraph);
+  });
+}
+
 function parseMarkdown(text: string, view: EditorView, context: ResolvedPos): Slice {
   const { schema, selection } = view.state;
   text = text.replace(/\r\n?/g, '\n');
+  const nested = inNestedBlockContainer(context);
   const hasDefinitions = definition.test(text);
   const hasBold = /[\p{P}\p{S}](?:\*\*|__)(?=\p{Script=Han})/u.test(text);
   const body = hasBold || hasDefinitions ? maskCode(text) : text;
   const parse = (source: string, prose: string) => withImageValidationScope(() => {
     const template = document.createElement('template');
     template.innerHTML = editorMarkdownHtml(hasBold ? restoreBold(source, prose) : source);
+    if (nested) demoteNestedToc(template.content);
     return DOMParser.fromSchema(schema).parse(template.content);
   });
   let doc = parse(text, body);
@@ -309,6 +335,7 @@ export function createMarkdownPaste() {
         return pending.slice;
       }
       if (pending.event && !isVsCodeSource(pending.event) && looksLikeMarkdown(text)) {
+        if (standaloneToc.test(text) && inNestedBlockContainer(context)) return null;
         pending.slice = parseMarkdown(text, view, context);
         return pending.slice;
       }

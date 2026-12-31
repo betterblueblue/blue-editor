@@ -45,6 +45,17 @@ it.each([true, false])('偏好为 %s，改首段后两次保存重开仍能区�
   }
 });
 
+function allHeadings(editor: ReturnType<typeof setup>['editor']) {
+  const out: [number, string][] = [];
+  editor.state.doc.descendants(node => {
+    if (node.type.name !== 'heading') return;
+    const text = node.textBetween(0, node.content.size, ' ', leaf => leaf.type.name === 'hardBreak' ? ' ' : '')
+      .replace(/\s+/g, ' ').trim();
+    if (text) out.push([Number(node.attrs.level || 1), text]);
+  });
+  return out;
+}
+
 // 换行上的旧格式在第一次保存时应被纠正。第二次还要逐个比较换行自身的标记。
 function roundTrip(ctx: ReturnType<typeof setup>, expected?: string) {
   const { host, editor } = ctx;
@@ -137,7 +148,8 @@ it.each([1, 2] as const)('H3 前言修改不拆开 %i 级下划线标题及引�
   const md = `前言\n\n甲\n乙\n${underline}\n\n> 甲\n> 乙\n> ${underline}`;
   const ctx = setup(md);
   ctx.editor.commands.insertContentAt(2, '改');
-  expect(ctx.host.getHeadings().map(h => [h.level, h.text])).toEqual([[level, '甲 乙'], [level, '甲 乙']]);
+  expect(ctx.host.getHeadings().map(h => [h.level, h.text])).toEqual([[level, '甲 乙']]);
+  expect(allHeadings(ctx.editor)).toEqual([[level, '甲 乙'], [level, '甲 乙']]);
   roundTrip(ctx, md.replace('前言', '前改言'));
 });
 
@@ -167,7 +179,8 @@ it('H3 下划线标题不吞掉前面的列表正文和提示框标签', () => {
   const md = '- 正文\n\n  甲\n  乙\n  ---\n\n> [!TIP]\n>\n> 甲\n> 乙\n> ===';
   const ctx = setup(md);
   ctx.editor.view.dispatch(ctx.editor.state.tr.insertText('改', 3));
-  expect(ctx.host.getHeadings().map(h => [h.level, h.text])).toEqual([[2, '甲 乙'], [1, '甲 乙']]);
+  expect(ctx.host.getHeadings()).toEqual([]);
+  expect(allHeadings(ctx.editor)).toEqual([[2, '甲 乙'], [1, '甲 乙']]);
   roundTrip(ctx, md.replace('正文', '改正文'));
 });
 

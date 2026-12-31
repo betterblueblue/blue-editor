@@ -387,6 +387,26 @@ describe('正文静态化准备', () => {
     expect(crowdedHost.querySelector('.blue-table-card')).not.toBeNull();
     expect(crowdedHost.querySelector('table')).toBeNull();
   });
+
+  it('长图展开静态目录且不含可点链接，无标题时不留空壳', async () => {
+    const md = '[TOC]\n\n# 总览\n\n## 细项\n\n### 末节\n\n正文';
+    const result = await buildArticleImage(snap(md), 'desktop', null);
+    const host = parse(result.body);
+    const toc = host.querySelector('.md-toc')!;
+    expect(toc).not.toBeNull();
+    expect(toc.querySelectorAll('a')).toHaveLength(0);
+    expect(toc.querySelectorAll('.md-toc-item')).toHaveLength(3);
+    expect([...toc.querySelectorAll('.md-toc-item')].map(el => el.getAttribute('data-depth'))).toEqual(['0', '1', '2']);
+    expect(toc.textContent).toContain('目录');
+    expect(toc.textContent).toContain('细项');
+    expect(result.body).not.toContain('href=');
+    expect(result.css).toContain('.blue-article-root .md-toc');
+    expect(result.css).toContain('.blue-article-root .md-toc-item[data-depth="5"]');
+
+    const empty = await buildArticleImage(snap('[TOC]\n\n只有正文'), 'desktop', null);
+    expect(parse(empty.body).querySelector('.md-toc')).toBeNull();
+    expect(empty.body).not.toContain('[TOC]');
+  });
 });
 
 describe('代码高亮安全渲染', () => {

@@ -598,7 +598,7 @@ export async function buildArticleImage(
 
   const skin = migrateSkinId(snapshot.skin);
   const softLineBreaks = snapshot.softLineBreaks ?? true;
-  const html = markdownToCleanHtml(markdown, { renderMath: true, softLineBreaks: !!softLineBreaks, upgradeTasks: true });
+  const html = markdownToCleanHtml(markdown, { renderMath: true, softLineBreaks: !!softLineBreaks, upgradeTasks: true, tocMode: 'plain' });
   throwIfAborted(signal);
 
   const tpl = document.createElement('template');

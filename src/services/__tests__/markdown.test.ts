@@ -6,13 +6,19 @@ import {
   decodeRawHtmlB64,
   editorJsonToMarkdown,
   encodeRawHtml,
+  extractMarkdownHeadings,
+  extractTopLevelTocLines,
+  findSourceExplicitAnchorOffset,
   isAllowedImage,
   markdownToCleanHtml,
   markdownToEditorHtml,
+  markdownToEpubFragment,
+  matchSourceBlocks,
   renderRawHtmlPreview,
   renderSplitPreview,
   serializeWithLines,
 } from '../markdown';
+import { assignDomHeadingIdsAndRewriteAnchors, collectNonHeadingDomIds } from '../toc';
 import { resolveLocalPath } from '../../ui/paths';
 import { hasActiveImageValidationScope } from '../htmlSanitizer';
 import { buildPlatformHtml } from '../publish';
@@ -22,6 +28,307 @@ function parseFragment(html: string): DocumentFragment {
   template.innerHTML = html;
   return template.content;
 }
+
+describe('文档内目录', () => {
+  it.each(['[TOC]', '[toc]', '[Toc]', '   [tOc]  \t'])('识别独立一行的 %s 并保留大小写', source => {
+    const raw = source.trim();
+    expect(markdownToEditorHtml(source)).toBe(`<div data-type="toc" data-raw="${raw}"></div>`);
+    expect(editorJsonToMarkdown({ content: [{ type: 'toc', attrs: { raw } }] })).toBe(`${raw}\n`);
+  });
+
+  it.each(['```md\n[toc]\n```', '~~~\n[TOC]\n~~~', '`[toc]`', '> [TOC]', '> 正文\n> [TOC]',
+    '- [toc]', '1. 文字\n   [toc]', '    [toc]', '\t[toc]', '[toc]: https://example.com',
+    '[toc] 后文', '\\[toc]', '&#91;toc]', '[toc](./doc.md)', '$$\n[toc]\n$$',
+  ])('不把代码、引用、列表、链接或普通文字误认成目录 %s', source => {
+    expect(markdownToEditorHtml(source)).not.toContain('data-type="toc"');
+    expect(extractTopLevelTocLines(source)).toEqual(new Set());
+  });
+
+  it.each([
+    ['[toc]\n\n[toc]: https://example.org\n\n尾巴', 'toc', 1],
+    ['[toc]: https://example.org\n\n[TOC]\n\n尾巴', 'TOC', 3],
+    ['[ToC]\n\n[TOC]: https://example.org\n\n尾巴', 'ToC', 1],
+  ] as const)('保留引用式链接及原始行号 %s', (md, text, line) => {
+    const clean = parseFragment(markdownToCleanHtml(md, { sourceLines: true }));
+    expect(clean.querySelector('p')?.getAttribute('data-source-line')).toBe(String(line));
+    for (const root of [clean, parseFragment(markdownToEditorHtml(md))]) {
+      expect(root.querySelector('[data-type="toc"]')).toBeNull();
+      expect(root.querySelector('p > a[href="https://example.org"]')?.textContent).toBe(text);
+      expect(root.lastElementChild?.textContent).toBe('尾巴');
+    }
+    expect(extractTopLevelTocLines(md)).toEqual(new Set());
+    expect(extractMarkdownHeadings(md)).toEqual([]);
+  });
+
+  it('只返回顶层目录的源码行号，跳过文件头、列表续行和折叠块，忽略代码里的引用定义', () => {
+    const md = ['---', 'title: 示例', '---', '[TOC]', '# 甲', '', '1. 文字', '   [toc]', '',
+      '```md', '[toc]: https://example.org', '```', '', '<details>', '', '[toc]', '', '</details>', '', '  [ToC]'].join('\r\n');
+    expect(extractTopLevelTocLines(md)).toEqual(new Set([3, 19]));
+    expect(parseFragment(markdownToEditorHtml(md)).querySelectorAll('[data-type="toc"]')).toHaveLength(2);
+    expect(parseFragment(markdownToCleanHtml(md)).querySelectorAll('nav.md-toc')).toHaveLength(2);
+  });
+
+  it('独立目录后面的分隔线单独成块，延续正文时保留 Setext 标题', () => {
+    const md = '[TOC]\n---\n# 标题';
+    expect([...parseFragment(markdownToEditorHtml(md)).children].map(el => el.tagName)).toEqual(['DIV', 'HR', 'H1']);
+    expect([...parseFragment(markdownToCleanHtml(md)).children].map(el => el.tagName)).toEqual(['NAV', 'HR', 'H1']);
+    expect(extractMarkdownHeadings(md)).toEqual([{ text: '标题', level: 1, line: 3, id: '标题' }]);
+    expect(extractMarkdownHeadings(`正文\n${md}`)[0]).toMatchObject({ level: 2, text: '正文 [TOC]' });
+    expect(extractTopLevelTocLines('第一段\n[TOC]')).toEqual(new Set());
+  });
+
+  it.each(['', '正文\n\n', '# 标题\n', '```\nx\n```\n', '- 列表\n\n', '---\n'])(
+    '独立目录在已有块之后仍能识别 %s', before => {
+      expect(extractTopLevelTocLines(`${before}[toc]`)).toEqual(new Set([before.split('\n').length - 1]));
+    },
+  );
+
+  it.each([
+    ['`起始\n[toc]\n结束`', 'p > code', '起始 [toc] 结束'],
+    ['[开头\n[toc]\n结束](https://example.org)', 'p > a[href="https://example.org"]', '开头[toc]结束'],
+    ['[toc]\n===\n\n[toc]: https://example.org', 'h1 > a[href="https://example.org"]', 'toc'],
+  ])('跨行标记和引用标题经过真实编辑器保存后结构不变 %s', (md, selector, text) => {
+    const host = createTocEditor();
+    try {
+      host.setMarkdown(md);
+      for (const source of [md, host.getMarkdown()]) {
+        expect(extractTopLevelTocLines(source)).toEqual(new Set());
+        host.setMarkdown(source);
+        for (const root of [host.editor.view.dom, parseFragment(markdownToCleanHtml(source, { softLineBreaks: true }))]) {
+          expect(root.querySelectorAll(selector)).toHaveLength(1);
+          expect(root.querySelector(selector)?.textContent).toBe(text);
+        }
+      }
+    } finally { host.destroy(); }
+  });
+
+  it('源码定位按原字符计数，跳过代码、文件头、注释和同名的非锚点属性', () => {
+    const prefix = ['---', 'title: <a name="入口"></a>', '---', '', '```html', '<a name="入口"></a>', '```', '',
+      '    <a id="入口"></a>', '', '`<a id="入口"></a>`', '', '<!-- <a id="入口"></a> -->', '',
+      '<div data-id="入口" name="入口"></div>', '', '  '].join('\r\n');
+    const md = prefix + '<A title="x > y" NAME=入口></A>';
+    expect(findSourceExplicitAnchorOffset(md, '#%E5%85%A5%E5%8F%A3')).toBe(prefix.length);
+    expect(findSourceExplicitAnchorOffset(prefix, '入口')).toBe(-1);
+    const inline = '`<a id="Intro"></a>` 和 <a id="Intro"></a>';
+    expect(findSourceExplicitAnchorOffset(inline, 'intro')).toBe(-1);
+    const block = '<div>\n  <h2 id="Intro">标题</h2>\n</div>';
+    expect(findSourceExplicitAnchorOffset(block, '#INTRO')).toBe(block.indexOf('<h2'));
+  });
+
+  it('同一 HTML 块的每个标题都有自己的源码行号，忽略注释、空标题和引用里的标题', () => {
+    const md = '[TOC]\n\n<h2>甲</h2>\n<h2>乙</h2>\n\n# 丙';
+    expect(extractMarkdownHeadings(md).map(h => [h.text, h.line])).toEqual([['甲', 3], ['乙', 4], ['丙', 6]]);
+    const mixed = ['<a id="top"></a>', '', '<h2>甲</h2>', '<!-- <h2>注释</h2> -->', '<h2></h2>',
+      '<blockquote><h2>引用</h2></blockquote>', '<h2 title="原始标题">乙</h2>'].join('\r\n');
+    expect(extractMarkdownHeadings(mixed).map(h => [h.text, h.line])).toEqual([['甲', 3], ['乙', 7]]);
+  });
+
+  it('随文显示的 HTML 不占用锚点，独立的空锚点仍然生效', () => {
+    const md = '[TOC]\n\n随文 <a id="intro"></a> 仅作说明\n\n# Intro';
+    expect(findSourceExplicitAnchorOffset(md, '#intro')).toBe(-1);
+    expect(extractMarkdownHeadings(md)).toEqual([{ level: 1, text: 'Intro', id: 'intro', line: 5 }]);
+    for (const root of [parseFragment(markdownToEditorHtml(md)), parseFragment(markdownToCleanHtml(md))]) {
+      expect(root.querySelector('a#intro')).toBeNull();
+      expect(root.querySelector('p')?.textContent).toBe('随文 <a id="intro"></a> 仅作说明');
+    }
+    const withAnchor = `${md}\n\n<a id="intro"></a>`;
+    expect(findSourceExplicitAnchorOffset(withAnchor, '#intro')).toBe(withAnchor.lastIndexOf('<a'));
+  });
+
+  it('折叠正文中独立的 [toc] 在富文本、分屏和 EPUB 片段中保留原文', () => {
+    const md = '<details>\n<summary>折叠</summary>\n\n[toc]\n\n</details>\n\n# 顶层';
+    const host = createTocEditor();
+    try {
+      host.setMarkdown(md);
+      for (const root of [host.editor.view.dom, renderSplitPreview(md).fragment, markdownToEpubFragment(md)]) {
+        expect(root.querySelector('.raw-details-body p')?.textContent).toBe('[toc]');
+        expect(root.querySelector('[data-type="toc"]')).toBeNull();
+      }
+    } finally { host.destroy(); }
+  });
+
+  it('只转义顶层字面标记，写回目录节点时拒绝额外内容', () => {
+    const literal = { type: 'paragraph', content: [{ type: 'text', text: '[ToC]' }] };
+    const doc = { content: [literal, { type: 'blockquote', content: [literal] },
+      { type: 'toc', attrs: { raw: '[toc]\n正文' } }, { type: 'toc' }] };
+    expect(editorJsonToMarkdown(doc)).toBe('\\[ToC]\n\n> [ToC]\n\n[TOC]\n\n[TOC]\n');
+    expect(serializeWithLines(doc).markdown).toBe(editorJsonToMarkdown(doc));
+  });
+
+  function createTocEditor() {
+    const div = () => document.createElement('div');
+    return createBlueEditor({
+      element: div(), scrollContainer: div(), slashMenuEl: div(), tableBarEl: div(), bubbleBarEl: div(),
+      getDocPath: () => null, isTypewriter: () => false, isFocusMode: () => false,
+      onChange: vi.fn(), onSelectionChange: vi.fn(), onOpenCard: vi.fn(), onOpenLink: vi.fn(), onToast: vi.fn(),
+    });
+  }
+
+  it('列表开头的标题在真实编辑器中保持嵌套，保存和重开不增加空行', () => {
+    const host = createTocEditor();
+    try {
+      for (const item of ['- # 嵌套', '1. # 嵌套', '- 开头\n  # 嵌套']) {
+        const md = `[TOC]\n\n${item}\n\n# 顶层`;
+        expect(extractMarkdownHeadings(md).map(h => h.text)).toEqual(['顶层']);
+        const clean = parseFragment(markdownToCleanHtml(md));
+        expect(clean.querySelector('li > h1')?.textContent).toBe('嵌套');
+        expect([...clean.querySelectorAll('nav a')].map(a => a.textContent)).toEqual(['顶层']);
+        host.editor.commands.setContent(markdownToEditorHtml(md));
+        for (let pass = 0; pass < 2; pass++) {
+          const json = host.editor.getJSON();
+          expect(host.getHeadings().map(h => h.text)).toEqual(['顶层']);
+          expect(json.content?.[1].content?.[0]).toMatchObject({
+            type: 'listItem', content: [{ type: 'paragraph' }, { type: 'heading', content: [{ text: '嵌套' }] }],
+          });
+          const saved = editorJsonToMarkdown(json);
+          expect(saved).toBe(`${md}\n`);
+          host.setMarkdown(saved);
+        }
+      }
+    } finally { host.destroy(); }
+  });
+
+  it('引用链接在真实编辑器保存后仍带网址', () => {
+    const host = createTocEditor();
+    try {
+      host.setMarkdown('[toc]\n\n[TOC]\n\n[toc]: https://example.org\n\n尾巴');
+      expect(editorJsonToMarkdown(host.editor.getJSON())).toBe('[toc](https://example.org)\n\n[TOC](https://example.org)\n\n尾巴\n');
+    } finally { host.destroy(); }
+  });
+
+  it('普通文字经过编辑器反复保存、重开仍为普通段落，反斜杠数量不变', () => {
+    const host = createTocEditor();
+    try {
+      for (const source of ['\\[toc]', '&#91;toc]']) {
+        host.setMarkdown(source);
+        for (let pass = 0; pass < 3; pass++) {
+          expect(host.editor.state.doc.firstChild?.type.name).toBe('paragraph');
+          expect(host.editor.state.doc.textContent).toBe('[toc]');
+          const saved = editorJsonToMarkdown(host.editor.getJSON());
+          expect(saved).toBe('\\[toc]\n');
+          host.setMarkdown(saved);
+        }
+      }
+    } finally { host.destroy(); }
+  });
+
+  it('提取顶层标题的可见文字和原行号，跳过文件头、代码、嵌套和空标题', () => {
+    const md = ['---', 'title: 示例', '# 注释', '---', '[TOC]', '# **小结**', '```md', '# 围栏', '```', '',
+      '    # 缩进', '', '> # 引文', '', '- # 列表', '', '##', '### `小结`', '', 'A **B** [中文](url) &amp; `C`', '---'].join('\r\n');
+    const headings = extractMarkdownHeadings(md);
+    expect(headings).toEqual([
+      { level: 1, text: '小结', id: '小结', line: 6 }, { level: 3, text: '小结', id: '小结-1', line: 18 },
+      { level: 2, text: 'A B 中文 & C', id: 'a-b-中文-c', line: 20 },
+    ]);
+    const root = parseFragment(markdownToCleanHtml(md));
+    expect([...root.querySelectorAll('nav a')].map(a => a.textContent)).toEqual(headings.map(h => h.text));
+  });
+
+  it('同一文档可放多处目录，正文链接按重名编号或旧标题写法跳转', () => {
+    const md = '[TOC]\n# 小结\n## 小结\n[toc]\n### Hello，世界！\n\n[第二个](#小结-1) [旧链接](#HELLO世界)';
+    const root = parseFragment(markdownToCleanHtml(md));
+    expect(root.querySelectorAll('nav.md-toc[aria-label="目录"]')).toHaveLength(2);
+    for (const nav of root.querySelectorAll('nav')) {
+      expect([...nav.querySelectorAll('a')].map(a => a.getAttribute('href'))).toEqual(['#小结', '#小结-1', '#hello-世界']);
+    }
+    expect([...root.querySelectorAll('p a')].map(a => a.getAttribute('href'))).toEqual(['#小结-1', '#hello-世界']);
+    expect([...root.querySelectorAll('h1,h2,h3')].map(h => h.id)).toEqual(['小结', '小结-1', 'hello-世界']);
+    const plain = parseFragment(markdownToCleanHtml(md, { tocMode: 'plain' }));
+    expect(plain.querySelectorAll('nav span.md-toc-text')).toHaveLength(6);
+    expect(plain.querySelector('nav a')).toBeNull();
+    expect(plain.querySelectorAll('p a')).toHaveLength(2);
+  });
+
+  it('手写空锚点优先，未写目录时也分配标题 ID', () => {
+    const root = parseFragment(markdownToCleanHtml('# Intro\n\n<a id="intro"></a>\n\n[原锚点](#intro)'));
+    expect(root.querySelector('h1')?.id).toBe('intro-1');
+    expect(root.querySelector('a[href]')?.getAttribute('href')).toBe('#intro');
+  });
+
+  it('手写锚点先占用编号，源码、预览和导出的重名标题编号相同', () => {
+    const md = '[TOC]\n\n<a id="intro"></a>\n\n# Intro\n\n第一\n\n# Intro\n\n第二';
+    const ids = ['intro-1', 'intro-2'];
+    expect(extractMarkdownHeadings(md).map(h => [h.line, h.id])).toEqual([[5, ids[0]], [9, ids[1]]]);
+    for (const root of [parseFragment(markdownToCleanHtml(md)), renderSplitPreview(md).fragment]) {
+      expect([...root.querySelectorAll('h1')].map(h => h.id)).toEqual(ids);
+      expect(collectNonHeadingDomIds(root)).toEqual(new Set(['intro']));
+    }
+    const code = '```html\n<a id="intro"></a>\n```\n\n`<a id="intro"></a>`\n\n# Intro';
+    expect(extractMarkdownHeadings(code)[0].id).toBe('intro');
+  });
+
+  it('显式 HTML 标题和非标题元素都先占用编号，忽略被清理的标签', () => {
+    const md = '# Intro\n\n<h2 id="intro">手写标题</h2>\n\n<div id="intro-1"></div>\n\n<script id="intro-2"></script>';
+    const expected = [{ level: 1, text: 'Intro', id: 'intro-2', line: 1 }, { level: 2, text: '手写标题', id: 'intro', line: 3 }];
+    expect(extractMarkdownHeadings(md)).toEqual(expected);
+    const root = parseFragment(markdownToCleanHtml(md));
+    expect([...root.querySelectorAll('h1,h2')].map(h => h.id)).toEqual(expected.map(h => h.id));
+  });
+
+  it('公式标题按公式源码生成文字和锚点，排版前后只读一次公式', () => {
+    const md = '[TOC]\n\n# $x$\n\n# 三 $a+b$ 次';
+    const headings = [{ level: 1, text: 'x', id: 'x' }, { level: 1, text: '三 a+b 次', id: '三-a-b-次' }];
+    expect(extractMarkdownHeadings(md).map(({ line, ...h }) => h)).toEqual(headings);
+    const clean = parseFragment(markdownToCleanHtml(md));
+    expect(clean.querySelector('h1')?.textContent).toBe('$x$');
+    expect([...clean.querySelectorAll('nav a')].map(a => a.textContent)).toEqual(['x', '三 a+b 次']);
+    for (const root of [clean, parseFragment(markdownToEditorHtml(md)), renderSplitPreview(md).fragment]) {
+      expect(assignDomHeadingIdsAndRewriteAnchors(root)).toEqual(headings);
+    }
+  });
+
+  it('折叠内标题保留正文，源码、编辑器和导出目录只收录外层标题', () => {
+    const md = '<details>\n<summary>折叠</summary>\n\n# 折叠内标题\n\n</details>\n\n# 顶层';
+    expect(extractMarkdownHeadings(md)).toEqual([{ level: 1, text: '顶层', id: '顶层', line: 8 }]);
+    const clean = parseFragment(markdownToCleanHtml(`[TOC]\n\n${md}`));
+    expect(clean.querySelector('details h1')?.textContent).toBe('折叠内标题');
+    expect([...clean.querySelectorAll('nav a')].map(a => a.textContent)).toEqual(['顶层']);
+    const editor = parseFragment(markdownToEditorHtml(md));
+    expect([...editor.querySelectorAll('h1')].map(h => h.textContent)).toEqual(['顶层']);
+    expect(decodeRawHtmlB64(editor.querySelector('[data-raw-b64]')!.getAttribute('data-raw-b64')!)).toContain('# 折叠内标题');
+  });
+
+  it('嵌套折叠块内的标题和链接定义不影响外层，保留外层目录行号', () => {
+    const md = ['<details>', '<summary>外层</summary>', '<details><summary>内层</summary></details>', '',
+      '# 仍在折叠里', '', '[toc]: https://example.org', '', '</details>', '', '[TOC]', '# 正文'].join('\n');
+    expect(extractTopLevelTocLines(md)).toEqual(new Set([10]));
+    expect(extractMarkdownHeadings(md)).toEqual([{ level: 1, text: '正文', id: '正文', line: 12 }]);
+    const { fragment, anchors } = renderSplitPreview(md);
+    expect([...fragment.querySelectorAll('nav a')].map(a => a.textContent)).toEqual(['正文']);
+    expect(anchors.map(a => a.line)).toEqual([0, 10, 11]);
+  });
+
+  it('无标题时移除空目录，保留下一段的真实分屏坐标', () => {
+    const md = '[TOC]\n\n正文';
+    for (const tocMode of ['linked', 'plain'] as const) {
+      expect(markdownToCleanHtml(md, { tocMode })).toBe('<p>正文</p>\n');
+    }
+    expect(renderSplitPreview(md).anchors.map(a => [a.element.tagName, a.line])).toEqual([['P', 2]]);
+  });
+
+  it('占位模式与 EPUB 片段不提前分配标题 ID 或改写链接', () => {
+    const md = '[ToC]\n# Hello\n\n[跳转](#HELLO)';
+    for (const root of [parseFragment(markdownToCleanHtml(md, { tocMode: 'placeholder' })), markdownToEpubFragment(md)]) {
+      expect(root.firstElementChild?.outerHTML).toBe('<div data-type="toc"></div>');
+      expect(root.querySelector('h1')?.hasAttribute('id')).toBe(false);
+      expect(root.querySelector('a')?.getAttribute('href')).toBe('#HELLO');
+    }
+    expect(parseFragment(markdownToCleanHtml(md)).querySelector('h1')?.id).toBe('hello');
+  });
+
+  it('行号跟随替换后的目录，多处同样的目录按顺序映射，分屏坐标从 0 开始', () => {
+    const md = '<a id="top"></a>\r\n\r\n[TOC]\r\n# 甲\r\n\r\n[TOC]';
+    const doc = { content: [{ type: 'rawHtmlBlock', attrs: { raw: '<a id="top"></a>' } }, { type: 'toc' },
+      { type: 'heading', content: [{ type: 'text', text: '甲' }] }, { type: 'toc' }] };
+    const html = markdownToCleanHtml(md, { sourceLines: true });
+    expect([...parseFragment(html).querySelectorAll('nav,h1')].map(el => el.getAttribute('data-source-line'))).toEqual(['3', '4', '6']);
+    expect(matchSourceBlocks(md, doc)).toEqual([{ index: 0, line: 0 }, { index: 1, line: 2 }, { index: 2, line: 3 }, { index: 3, line: 5 }]);
+    const { fragment, anchors } = renderSplitPreview(md);
+    expect(anchors.map(a => [a.element.tagName, a.line])).toEqual([['NAV', 2], ['H1', 3], ['NAV', 5]]);
+    expect(fragment.querySelector('[data-source-line]')).toBeNull();
+    expect(anchors.every(a => fragment.contains(a.element))).toBe(true);
+  });
+});
 
 describe('base64 原始 HTML 编解码', () => {
   it('保留中文、换行和引号尖括号', () => {

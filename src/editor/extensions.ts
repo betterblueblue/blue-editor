@@ -6,19 +6,20 @@ import CodeBlock, { type CodeBlockOptions } from '@tiptap/extension-code-block';
 import Heading from '@tiptap/extension-heading';
 import { codeHighlight } from './codeHighlight';
 import { inTableCell } from './mermaidInsert';
-import { inInlineCode, isVsCodeSource } from './markdownPaste';
+import { inInlineCode, inNestedBlockContainer, isVsCodeSource } from './markdownPaste';
 import { isMermaidLanguage } from '../services/mermaid';
 import { createDiagramBlock, type DiagramBlock, type DiagramOptions } from './mermaidView';
 import Image, { type ImageOptions } from '@tiptap/extension-image';
 import { closeHistory, redo, undo } from '@tiptap/pm/history';
 import { AllSelection, NodeSelection, Plugin, PluginKey, TextSelection, type EditorState, type Transaction } from '@tiptap/pm/state';
-import { liftTarget } from '@tiptap/pm/transform';
-import { DOMSerializer, type Node as PMNode } from '@tiptap/pm/model';
+import { liftTarget, type Mapping } from '@tiptap/pm/transform';
+import { DOMSerializer, Fragment, Slice, type Node as PMNode } from '@tiptap/pm/model';
 import { Decoration, DecorationSet } from '@tiptap/pm/view';
 import katex from 'katex';
 import { lowlight } from '../services/codeHighlighter';
 import { resolveImageDisplaySrc } from '../services/bridge';
 import { decodeRawHtmlB64, isAllowedImage, renderRawHtmlPreview } from '../services/markdown';
+import { extractHeadingsFromHtmlFragment, normalizeTocRaw, rawHtmlHeadingElement } from '../services/toc';
 import { iconSvg } from '../utils/icons';
 import { pairAlignBlocks } from '../utils/htmlAlign';
 
@@ -283,6 +284,8 @@ export const MathInline = Node.create({
       dom.contentEditable = 'false';
       dom.title = '点击编辑行内公式';
       let currentLatex = String(node.attrs.latex || '');
+      dom.setAttribute('data-type', 'math-inline');
+      dom.setAttribute('data-latex', currentLatex);
       renderLatex(dom, currentLatex, false);
 
       dom.addEventListener('click', (e) => {
@@ -317,6 +320,9 @@ export const MathInline = Node.create({
           if (updatedNode.type.name !== 'mathInline') return false;
           currentNode = updatedNode;
           const nextLatex = String(updatedNode.attrs.latex || '');
+          // 公式源码属性始终与节点同步，打印克隆时才能读到单份 LaTeX。
+          dom.setAttribute('data-type', 'math-inline');
+          dom.setAttribute('data-latex', nextLatex);
           // 仅位置或选区变化而公式内容未变时跳过重复的 KaTeX DOM 重建。
           if (nextLatex === currentLatex) return true;
           currentLatex = nextLatex;
@@ -629,6 +635,440 @@ export const Callout = Node.create({
   },
 });
 
+/** 提取标题用于目录和跳转的纯文本：换行折算空格，行内公式取 LaTeX 源码 */
+export function extractHeadingPlainText(node: PMNode): string {
+  let text = '';
+  node.descendants(child => {
+    if (child.isText) text += child.text ?? '';
+    else if (child.type.name === 'hardBreak') text += ' ';
+    else if (child.type.name === 'mathInline') text += String(child.attrs?.latex ?? '');
+  });
+  return text.replace(/\s+/g, ' ').trim();
+}
+
+/** 顶层标题统一格式：只扫描文档顶层节点，避免收录引用、提示框、列表、表格里的嵌套标题 */
+export interface TopLevelHeading {
+  level: number;
+  text: string;
+  pos: number;
+  existingId?: string;
+  htmlHeadingIndex?: number;
+}
+
+export function collectTopLevelHeadings(doc: PMNode): TopLevelHeading[] {
+  const out: TopLevelHeading[] = [];
+  doc.forEach((node, pos) => {
+    if (node.type.name === 'rawHtmlBlock') {
+      const html = String(node.attrs.raw ?? node.attrs.html ?? '');
+      extractHeadingsFromHtmlFragment(html).forEach((heading, htmlHeadingIndex) => {
+        out.push({ ...heading, pos, htmlHeadingIndex });
+      });
+      return;
+    }
+    if (node.type.name !== 'heading') return;
+    const text = extractHeadingPlainText(node);
+    if (text) out.push({ level: Number(node.attrs.level || 1), text, pos });
+  });
+  return out;
+}
+
+const tocViewUpdaters = new WeakMap<HTMLElement, () => void>();
+
+/** 刷新编辑区里所有目录卡片的标题列表，仅更新 DOM，不进入编辑器事务和撤销历史 */
+export function refreshTocBlockViews(root: ParentNode): void {
+  root.querySelectorAll<HTMLElement>('.md-toc-block').forEach(dom => tocViewUpdaters.get(dom)?.());
+}
+
+// 目录标记段落必须是顶层纯文本段落：含图片、公式、硬换行等非文本节点，或行内代码、链接时都不接管。
+function tocMarkerParagraphIsPlain(node: PMNode): boolean {
+  let plain = true;
+  node.forEach(child => {
+    if (!child.isText || child.marks.some(mark =>
+      mark.type.name === 'code' || mark.type.spec.code || mark.type.name === 'link')) plain = false;
+  });
+  return plain;
+}
+
+// Markdown 里缩进达到四列的内容不再是独立块，手打目录标记也沿用同一规则。
+function tocIndentWidth(text: string): number {
+  let width = 0;
+  for (const ch of /^[ \t]*/.exec(text)?.[0] ?? '') {
+    width = ch === '\t' ? width + 4 - (width % 4) : width + 1;
+  }
+  return width;
+}
+
+function replaceParagraphWithToc(
+  state: EditorState,
+  tr: Transaction,
+  paraStart: number,
+  paraEnd: number,
+  raw: string,
+): boolean {
+  const tocType = state.schema.nodes.toc;
+  const paragraphType = state.schema.nodes.paragraph;
+  if (!tocType || !paragraphType) return false;
+  const $para = state.doc.resolve(paraStart);
+  const container = $para.parent;
+  const index = $para.index();
+  const content = Fragment.fromArray([
+    tocType.create({ raw: normalizeTocRaw(raw) }),
+    paragraphType.create(),
+  ]);
+  if (!container.canReplace(index, index + 1, content)) return false;
+  // 负无穷时间戳让这一步单独成一条撤销记录，也不会把随后输入并进同一组。
+  closeHistory(tr).setTime(Number.NEGATIVE_INFINITY);
+  tr.replaceWith(paraStart, paraEnd, content);
+  tr.setSelection(TextSelection.create(tr.doc, Math.min(paraStart + 2, tr.doc.content.size)));
+  tr.scrollIntoView();
+  return true;
+}
+
+function deleteTocAt(editor: Editor, pos: number): boolean {
+  if (!editor.isEditable) return false;
+  const node = editor.state.doc.nodeAt(pos);
+  const paragraphType = editor.state.schema.nodes.paragraph;
+  if (!node || node.type.name !== 'toc' || !paragraphType) return false;
+  const $pos = editor.state.doc.resolve(pos);
+  const parent = $pos.parent;
+  const index = $pos.index();
+  const tr = closeHistory(editor.state.tr).setTime(Number.NEGATIVE_INFINITY);
+  if (parent.childCount === 1) {
+    if (!parent.canReplaceWith(index, index + 1, paragraphType)) return false;
+    tr.replaceWith(pos, pos + node.nodeSize, paragraphType.create());
+    tr.setSelection(TextSelection.near(tr.doc.resolve(pos + 1), 1));
+  } else {
+    tr.delete(pos, pos + node.nodeSize);
+    tr.setSelection(TextSelection.near(tr.doc.resolve(Math.min(pos, tr.doc.content.size)), -1));
+  }
+  editor.view.dispatch(tr.scrollIntoView());
+  return true;
+}
+
+function insertParagraphAfterToc(editor: Editor, pos: number): boolean {
+  if (!editor.isEditable) return false;
+  const node = editor.state.doc.nodeAt(pos);
+  const paragraphType = editor.state.schema.nodes.paragraph;
+  if (!node || node.type.name !== 'toc' || !paragraphType) return false;
+  const after = pos + node.nodeSize;
+  const tr = closeHistory(editor.state.tr).setTime(Number.NEGATIVE_INFINITY).insert(after, paragraphType.create());
+  tr.setSelection(TextSelection.create(tr.doc, Math.min(after + 1, tr.doc.content.size)));
+  editor.view.dispatch(tr.scrollIntoView());
+  return true;
+}
+
+function moveSelectionOutOfToc(editor: Editor, direction: 1 | -1): boolean {
+  const { state, view } = editor;
+  const selection = state.selection;
+  if (!(selection instanceof NodeSelection) || selection.node.type.name !== 'toc') return false;
+  const pos = selection.from;
+  const $pos = state.doc.resolve(pos);
+  const parent = $pos.parent;
+  const index = $pos.index();
+  const siblingIndex = index + direction;
+  if (siblingIndex < 0) return false;
+  if (siblingIndex >= parent.childCount) return direction === 1 ? insertParagraphAfterToc(editor, pos) : false;
+  const sibling = parent.child(siblingIndex);
+  const siblingPos = direction === 1 ? pos + selection.node.nodeSize : pos - parent.child(index - 1).nodeSize;
+  if (sibling.isTextblock) {
+    const target = direction === 1 ? siblingPos + 1 : siblingPos + sibling.nodeSize - 1;
+    const tr = state.tr.setSelection(TextSelection.near(state.doc.resolve(target), direction));
+    view.dispatch(tr.scrollIntoView());
+    return true;
+  }
+  if (sibling.type.spec.selectable !== false) {
+    view.dispatch(state.tr.setSelection(NodeSelection.create(state.doc, siblingPos)).scrollIntoView());
+    return true;
+  }
+  return false;
+}
+
+export interface TocBlockOptions {
+  /** 点击目录条目后的跳转回调；未配置时使用编辑器默认定位 */
+  onJumpHeading?: (pos: number, htmlHeadingIndex?: number) => void;
+  getPendingMapping?: () => Mapping;
+  refreshViews?: () => void;
+}
+
+/** 正文 `[TOC]` 原子目录块：只读卡片、随标题实时刷新、支持手打与斜杠插入 */
+export const TocBlock = Node.create<TocBlockOptions>({
+  name: 'toc',
+  group: 'block',
+  atom: true,
+  selectable: true,
+  isolating: true,
+
+  addOptions() {
+    return {
+      onJumpHeading: undefined,
+    };
+  },
+
+  addAttributes() {
+    return {
+      raw: {
+        default: '[TOC]',
+        parseHTML: (el: HTMLElement) => normalizeTocRaw(el.getAttribute('data-raw')),
+        renderHTML: (attrs: Record<string, unknown>) => ({ 'data-raw': normalizeTocRaw(attrs.raw as string | null) }),
+      },
+    };
+  },
+
+  parseHTML() {
+    return [
+      { tag: 'div[data-type="toc"]' },
+      { tag: 'nav[data-type="toc"]' },
+    ];
+  },
+
+  renderHTML({ node }) {
+    return ['div', {
+      'data-type': 'toc',
+      'data-raw': normalizeTocRaw(node.attrs.raw),
+      class: 'md-toc-block',
+    }];
+  },
+
+  addInputRules() {
+    // 输入 `[toc] `（末尾带空格且整段此前没有其他文本）时替换为目录块，并准备可继续输入的段落。
+    return [new InputRule({
+      find: /^[ \t]*\[toc\][ \t]$/i,
+      handler: (props) => {
+        const { state, range } = props;
+        const editor = this.editor;
+        if (!editor?.isEditable || editor.view.composing) return null;
+        const $start = state.doc.resolve(range.from);
+        if ($start.depth !== 1 || $start.parent.type.name !== 'paragraph') return null;
+        if (!tocMarkerParagraphIsPlain($start.parent)) return null;
+        if (tocIndentWidth($start.parent.textContent) >= 4) return null;
+        if (!state.selection.empty || state.selection.from !== $start.end()) return null;
+        if (!/^[ \t]*\[toc\][ \t]*$/i.test($start.parent.textContent)) return null;
+        const raw = normalizeTocRaw($start.parent.textContent.trim());
+        const paraStart = $start.before();
+        const paraEnd = $start.after();
+        if (!replaceParagraphWithToc(state, state.tr, paraStart, paraEnd, raw)) return null;
+        return;
+      },
+    })];
+  },
+
+  addKeyboardShortcuts() {
+    const isTocSelected = () => {
+      const selection = this.editor.state.selection;
+      return selection instanceof NodeSelection && selection.node.type.name === 'toc';
+    };
+    return {
+      Enter: () => {
+        const { editor } = this;
+        if (!editor.isEditable || editor.view.composing) return false;
+        const { state } = editor;
+        const { selection } = state;
+        if (selection instanceof NodeSelection && selection.node.type.name === 'toc') {
+          return insertParagraphAfterToc(editor, selection.from);
+        }
+        if (!selection.empty) return false;
+        const { $from } = selection;
+        if ($from.depth !== 1 || $from.parent.type.name !== 'paragraph') return false;
+        if (!tocMarkerParagraphIsPlain($from.parent)) return false;
+        if ($from.parentOffset !== $from.parent.content.size) return false;
+        if (tocIndentWidth($from.parent.textContent) >= 4) return false;
+        const match = /^[ \t]*(\[toc\])[ \t]*$/i.exec($from.parent.textContent);
+        if (!match) return false;
+        const tr = state.tr;
+        if (!replaceParagraphWithToc(state, tr, $from.before(), $from.after(), normalizeTocRaw(match[1]))) return false;
+        editor.view.dispatch(tr);
+        return true;
+      },
+      Backspace: () => {
+        const selection = this.editor.state.selection;
+        if (!(selection instanceof NodeSelection) || selection.node.type.name !== 'toc') return false;
+        return deleteTocAt(this.editor, selection.from);
+      },
+      Delete: () => {
+        const selection = this.editor.state.selection;
+        if (!(selection instanceof NodeSelection) || selection.node.type.name !== 'toc') return false;
+        return deleteTocAt(this.editor, selection.from);
+      },
+      ArrowUp: () => isTocSelected() && moveSelectionOutOfToc(this.editor, -1),
+      ArrowDown: () => isTocSelected() && moveSelectionOutOfToc(this.editor, 1),
+    };
+  },
+
+  addProseMirrorPlugins() {
+    return [new Plugin({
+      key: new PluginKey('tocNestedPasteGuard'),
+      props: {
+        transformPasted: (slice, view) => {
+          if (!inNestedBlockContainer(view.state.selection.$from)) return slice;
+          let changed = 0;
+          const demote = (fragment: Fragment): Fragment => {
+            const nodes: PMNode[] = [];
+            fragment.forEach(node => {
+              if (node.type.name === 'toc') {
+                changed++;
+                const raw = normalizeTocRaw(node.attrs.raw as string | null);
+                const { schema } = view.state;
+                nodes.push(schema.nodes.paragraph.create(null, schema.text(raw)));
+              } else if (node.childCount) {
+                const before = changed;
+                const children = demote(node.content);
+                nodes.push(changed === before ? node : node.copy(children));
+              } else {
+                nodes.push(node);
+              }
+            });
+            return Fragment.fromArray(nodes);
+          };
+          const content = demote(slice.content);
+          if (!changed) return slice;
+          return new Slice(content, slice.openStart, slice.openEnd);
+        },
+      },
+    })];
+  },
+
+  addNodeView() {
+    const nodeOptions = this.options;
+    return ({ node, editor, getPos }) => {
+      let currentNode = node;
+      const dom = document.createElement('div');
+      dom.className = 'md-toc-block';
+      dom.dataset.type = 'toc';
+      dom.dataset.raw = normalizeTocRaw(node.attrs.raw);
+      dom.contentEditable = 'false';
+      dom.setAttribute('contenteditable', 'false');
+
+      const header = document.createElement('div');
+      header.className = 'md-toc-header';
+      const title = document.createElement('span');
+      title.className = 'md-toc-title';
+      title.textContent = '目录';
+      const deleteBtn = document.createElement('button');
+      deleteBtn.type = 'button';
+      deleteBtn.className = 'md-toc-delete';
+      deleteBtn.title = '删除目录';
+      deleteBtn.setAttribute('aria-label', '删除目录');
+      deleteBtn.innerHTML = iconSvg('trash', 13);
+      header.append(title, deleteBtn);
+
+      const list = document.createElement('ul');
+      list.className = 'md-toc-list';
+      dom.append(header, list);
+
+      const jumpTo = ({ pos, htmlHeadingIndex }: TopLevelHeading) => {
+        if (nodeOptions.onJumpHeading) {
+          if (htmlHeadingIndex === undefined) nodeOptions.onJumpHeading(pos);
+          else nodeOptions.onJumpHeading(pos, htmlHeadingIndex);
+          return;
+        }
+        if (htmlHeadingIndex !== undefined) {
+          editor.chain().focus(null, { scrollIntoView: false }).setNodeSelection(pos).run();
+          rawHtmlHeadingElement(editor.view.nodeDOM(pos), htmlHeadingIndex)?.scrollIntoView?.({ block: 'center' });
+          return;
+        }
+        const next = Math.min(pos + 1, editor.state.doc.content.size);
+        editor.chain().focus(null, { scrollIntoView: false }).setTextSelection(next).run();
+        try {
+          const domAt = editor.view.domAtPos(next);
+          const el = domAt.node.nodeType === 1 ? domAt.node as HTMLElement : domAt.node.parentElement;
+          el?.scrollIntoView?.({ behavior: 'smooth', block: 'start' });
+        } catch {
+          // 边界定位失败时保留光标跳转
+        }
+      };
+
+      const renderList = (headings = collectTopLevelHeadings(editor.state.doc)) => {
+        if (!headings.length) {
+          list.replaceChildren();
+          const empty = document.createElement('li');
+          empty.className = 'md-toc-empty';
+          empty.textContent = '文档中暂无标题，添加标题后会自动生成目录';
+          list.appendChild(empty);
+          return;
+        }
+        const minLevel = headings.reduce((min, item) => Math.min(min, item.level), Infinity);
+        // 新插入的目录已经按当前文档渲染，无需再应用插入之前的变动。
+        const mapping = nodeOptions.getPendingMapping?.();
+        const start = mapping?.maps.length ?? 0;
+        const occurrences = new Map<string, number>();
+        const entries = headings.map((heading, index) => {
+          const key = `${heading.level}\0${heading.text}`;
+          const occurrence = occurrences.get(key) ?? 0;
+          occurrences.set(key, occurrence + 1);
+          const item = document.createElement('li');
+          item.className = 'md-toc-item';
+          item.dataset.level = String(heading.level);
+          item.dataset.depth = String(Math.max(0, heading.level - minLevel));
+          const link = document.createElement('button');
+          link.type = 'button';
+          link.className = 'md-toc-link';
+          link.textContent = heading.text;
+          link.title = heading.text;
+          link.addEventListener('mousedown', (e) => {
+            e.preventDefault();
+            e.stopPropagation();
+          });
+          link.addEventListener('click', (e) => {
+            e.preventDefault();
+            e.stopPropagation();
+            const current = collectTopLevelHeadings(editor.state.doc);
+            const sameHeading = (item: TopLevelHeading) => item.level === heading.level && item.text === heading.text;
+            const pending = mapping?.slice(start);
+            const mapped = pending?.mapResult(heading.pos, 1);
+            // 防抖窗口内标题已被删掉时只刷新目录，避免按文字回落误跳到后面的同名标题。
+            if (mapped?.deleted) {
+              if (mapping && mapping.maps.length > start && nodeOptions.refreshViews) nodeOptions.refreshViews();
+              else renderList(current);
+              return;
+            }
+            const moved = mapped && current.find(item => item.pos === mapped.pos &&
+              item.htmlHeadingIndex === heading.htmlHeadingIndex && sameHeading(item));
+            const target = moved || current.filter(sameHeading)[occurrence];
+            if (mapping && mapping.maps.length > start && nodeOptions.refreshViews) nodeOptions.refreshViews();
+            else if (!target || current[index] !== target || target.pos !== heading.pos) renderList(current);
+            if (target) jumpTo(target);
+          });
+          item.appendChild(link);
+          return item;
+        });
+        list.replaceChildren(...entries);
+      };
+
+      renderList();
+      tocViewUpdaters.set(dom, renderList);
+
+      deleteBtn.addEventListener('mousedown', (e) => {
+        e.preventDefault();
+        e.stopPropagation();
+      });
+      deleteBtn.addEventListener('click', (e) => {
+        e.preventDefault();
+        e.stopPropagation();
+        const pos = typeof getPos === 'function' ? getPos() : null;
+        if (typeof pos === 'number') deleteTocAt(editor, pos);
+      });
+
+      return {
+        dom,
+        stopEvent: (event) => {
+          const target = event.target;
+          return target instanceof Element && !!target.closest('.md-toc-link, .md-toc-delete');
+        },
+        ignoreMutation: () => true,
+        update(updatedNode) {
+          if (updatedNode.type.name !== 'toc') return false;
+          currentNode = updatedNode;
+          dom.dataset.raw = normalizeTocRaw(updatedNode.attrs.raw);
+          return true;
+        },
+        destroy() {
+          tocViewUpdaters.delete(dom);
+        },
+      };
+    };
+  },
+});
+
 /**
  * 增强标题：沿用 @tiptap/extension-heading 的全部级别、快捷键与输入规则，
  * 额外支持在标题最开头按 Backspace 逐级退回（H6→…→H1→普通段落），其余情况交还原生 Backspace。
@@ -716,6 +1156,7 @@ export function selectionHasImageInTextblock(state: EditorState): boolean {
 
 export function plainLeafText(node: PMNode): string {
   switch (node.type.name) {
+    case 'toc': return normalizeTocRaw(node.attrs?.raw as string | null | undefined);
     case 'mathInline': return `$${node.attrs.latex ?? ''}$`;
     case 'mathBlock': return `$$${node.attrs.latex ?? ''}$$`;
     case 'rawHtmlBlock': return String(node.attrs.raw ?? '');

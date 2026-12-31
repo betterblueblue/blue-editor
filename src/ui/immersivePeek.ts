@@ -1,4 +1,4 @@
-import MarkdownIt from 'markdown-it';
+import { extractMarkdownHeadings, extractTopLevelParagraphs } from '../services/markdown';
 
 export interface PeekTarget {
   index: number;
@@ -11,42 +11,38 @@ export interface PeekTarget {
 }
 
 type Heading = { level: number; text: string; pos: number };
-const parser = new MarkdownIt({ html: true });
 const clean = (text: string) => text.replace(/\s+/g, ' ').trim();
 
-// 只读语法树，不创建页面节点。围栏、表格、列表和引文里的文字不会冒充章节。
+// 标题统一复用服务层解析（已处理 YAML 文件头、嵌套容器和转义），这里只补段落预览。
 export function extractPeekTargets(markdown: string, headings?: Heading[]): PeekTarget[] {
-  const tokens = parser.parse(markdown, {});
-  const chapters: PeekTarget[] = [], paragraphs: PeekTarget[] = [];
-  let headingIndex = 0;
-  for (const [i, token] of tokens.entries()) {
-    if (token.level || !token.map) continue;
-    const heading = token.type === 'heading_open';
-    if (!heading && (chapters.length || token.type !== 'paragraph_open')) continue;
-    const inline = tokens[i + 1];
-    const label = clean((inline.children ?? []).map(t => {
-      if (t.type === 'softbreak' || t.type === 'hardbreak' || /^<br\s*\/?>$/i.test(t.content)) return ' ';
-      return t.type === 'text' || t.type === 'code_inline' ? t.content : '';
-    }).join(''));
-    const sourceLine = token.map[0];
-    if (heading) {
-      if (!label) continue;
-      const level = Number(token.tag.slice(1));
+  const markdownHeadings = extractMarkdownHeadings(markdown);
+  if (markdownHeadings.length) {
+    const chapters: PeekTarget[] = [];
+    let headingIndex = 0;
+    for (const heading of markdownHeadings) {
+      const level = heading.level;
+      const label = heading.text;
+      const sourceLine = Math.max(0, (heading.line ?? 1) - 1);
       const target: PeekTarget = { index: chapters.length, label, level, kind: 'heading', sourceLine };
       const host = headings?.[headingIndex];
-      if (host?.level === level && [label, inline.content].includes(clean(host.text))) {
+      if (host?.level === level && clean(host.text) === label) {
         target.headingPos = host.pos;
         headingIndex++;
       }
       chapters.push(target);
-    } else if (label && !/^\$\$[\s\S]*\$\$$/.test(label)) {
+    }
+    return chapters;
+  }
+  const paragraphs: PeekTarget[] = [];
+  for (const { text: label, sourceLine } of extractTopLevelParagraphs(markdown)) {
+    if (label && !/^\$\$[\s\S]*\$\$$/.test(label)) {
       const sentence = label.match(/^.*?(?:[。！？!?]+|\.(?=\s|$)|$)/u)![0];
       const chars = Array.from(sentence);
       paragraphs.push({ index: paragraphs.length, kind: 'paragraph', level: 0, sourceLine,
         label: chars.length > 32 ? chars.slice(0, 32).join('') + '…' : sentence });
     }
   }
-  return chapters.length ? chapters : paragraphs.length > 1 ? paragraphs : [];
+  return paragraphs.length > 1 ? paragraphs : [];
 }
 
 export interface ImmersivePeekHostOptions {

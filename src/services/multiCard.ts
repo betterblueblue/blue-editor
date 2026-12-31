@@ -2,6 +2,7 @@ import MarkdownIt from 'markdown-it';
 import { drawQuoteMotif } from '../../website/editor.js';
 import { migrateSkinId, type SkinId } from '../styles/skins';
 import { CARD_PALETTES, ellipsize, wrapCanvasLines } from './publish';
+import { extractMarkdownHeadings, extractTopLevelTocLines } from './markdown';
 
 export type MultiCardMode = 'auto' | 'heading' | 'hr';
 export interface MultiCardSource {
@@ -17,7 +18,7 @@ export interface MultiCardOptions extends MultiCardSource {
   author?: string;
 }
 
-type Kind = 'heading' | 'paragraph' | 'quote' | 'list' | 'hr' | 'hint';
+type Kind = 'heading' | 'paragraph' | 'quote' | 'list' | 'hr' | 'hint' | 'toc-title' | 'toc-item';
 interface CardText {
   text: string;
   strikes?: [number, number][];
@@ -26,6 +27,7 @@ interface Block extends CardText {
   kind: Kind;
   level?: number;
   marker?: string;
+  depth?: number;
 }
 interface Line extends Block {
   x: number;
@@ -110,8 +112,11 @@ function tableStart(first: string, second = ''): boolean {
 export function parseMultiCardMarkdown(markdown: string, fileTitle = '') {
   const lines = markdown.split(/\r\n?|\n/);
   const rows = lines.map(row => row.trim());
+  // 行号与原始 markdown 的 0-based 行号一致（CRLF 归一化不改变行序），用解析结果排除代码块、列表续行、引用和定义干扰。
+  const tocLines = extractTopLevelTocLines(markdown);
   const blocks: Block[] = [];
   let titleBlock: Block | undefined;
+  let tocHeadings: ReturnType<typeof extractMarkdownHeadings> | undefined;
   let hintCount = 0;
   const hint = (subject: string) => {
     blocks.push({ kind: 'hint', text: `[此处含${subject}，可在原稿查看]` });
@@ -139,7 +144,7 @@ export function parseMultiCardMarkdown(markdown: string, fileTitle = '') {
     current = { kind: 'paragraph' };
   };
   const append = (raw: string, ending: string, indent: number) => {
-    const heading = raw.match(/^(#{1,4})\s+(.+)/);
+    const heading = raw.match(/^(#{1,6})\s+(.+)/);
     const item = raw.match(/^([-*+]|\d+[.)])\s+(?:\[([ xX])\]\s+)?(.+)/);
     const prefix = raw.match(/^(?:>[ \t]*)+/)?.[0] ?? '';
     const depth = prefix.match(/>/g)?.length ?? 0;
@@ -177,7 +182,7 @@ export function parseMultiCardMarkdown(markdown: string, fileTitle = '') {
     if (heading) flush();
   };
 
-  const tableBody = (row?: string) => row && row.includes('|') && !/^(?:#{1,4}\s|>|!\[|```|~~~|\$\$|(?:[-*+]|\d+[.)])\s)/.test(row);
+  const tableBody = (row?: string) => row && row.includes('|') && !/^(?:#{1,6}\s|>|!\[|```|~~~|\$\$|(?:[-*+]|\d+[.)])\s)/.test(row);
   for (let i = 0; i < rows.length; i++) {
     const row = rows[i];
     if (!row) { flush(); continue; }
@@ -212,6 +217,16 @@ export function parseMultiCardMarkdown(markdown: string, fileTitle = '') {
     } else if (/^(?:-{3,}|\*{3,})$/.test(row)) {
       flush();
       blocks.push({ kind: 'hr', text: row });
+    } else if (tocLines.has(i)) {
+      flush();
+      tocHeadings ??= extractMarkdownHeadings(markdown);
+      if (tocHeadings.length) {
+        const minLevel = Math.min(...tocHeadings.map(h => h.level));
+        blocks.push({ kind: 'toc-title', text: '目录' });
+        for (const heading of tocHeadings) {
+          blocks.push({ kind: 'toc-item', text: heading.text, depth: Math.max(0, heading.level - minLevel) });
+        }
+      }
     } else {
       append(row, / {2,}$/.test(lines[i]) ? '  ' : '', indent);
     }
@@ -267,12 +282,15 @@ function wrapCardText(ctx: CanvasRenderingContext2D, source: CardText, width: nu
 
 function layoutBlock(ctx: CanvasRenderingContext2D, family: string, block: Block) {
   const { kind, level, marker } = block;
-  const size = level ? [0, 48, 42, 37, 34][level] : kind === 'hint' ? 26 : 32;
-  const height = kind === 'hr' ? 24 : Math.round(size * (level ? 1.42 : 1.6));
-  const gap = level ? 26 : kind === 'list' ? 8 : 18;
-  ctx.font = `${level ? 700 : 500} ${size}px ${family}`;
+  const size = level ? [0, 48, 42, 37, 34, 31, 29][level]
+    : kind === 'toc-title' ? 30 : kind === 'toc-item' ? 28 : kind === 'hint' ? 26 : 32;
+  const height = kind === 'hr' ? 24
+    : Math.round(size * (level || kind === 'toc-title' ? 1.42 : kind === 'toc-item' ? 1.55 : 1.6));
+  const gap = level ? 26 : kind === 'toc-title' ? 24 : kind === 'toc-item' ? 6 : kind === 'list' ? 8 : 18;
+  ctx.font = `${level || kind === 'toc-title' ? 700 : 500} ${size}px ${family}`;
   const indent = marker ? Math.min(250, Math.max(44, ctx.measureText(marker).width + 14))
-    : kind === 'quote' ? 28 : kind === 'hint' ? 16 : 0;
+    : kind === 'quote' ? 28 : kind === 'hint' ? 16
+      : kind === 'toc-item' ? 8 + Math.min(5, block.depth ?? 0) * 24 : 0;
   const texts = kind === 'hr' || kind === 'hint' ? [{ text: block.text }]
     : wrapCardText(ctx, block, TEXT_WIDTH - indent);
   return { ...block, texts, font: ctx.font, height, gap, indent };
@@ -319,6 +337,7 @@ export function buildMultiCardPlan(options: MultiCardOptions): MultiCardPlan {
     const b = body[i];
     if (options.mode === 'hr' && b.kind === 'hr' && b.text.startsWith('-')) { finish(); continue; }
     if (options.mode === 'heading' && b.level === 2) finish();
+    if (b.kind === 'toc-title' && lines.length && top + b.gap + b.height + 42 > BOTTOM) finish();
     if (b.kind === 'hr' && (!lines.length || top + b.gap + b.height > BOTTOM || !body[i + 1])) continue;
     if (b.level && lines.length) {
       // 连续小标题一起检查，给紧随其后的正文预留至多两行。
@@ -425,7 +444,8 @@ export function renderMultiCardPage(canvas: HTMLCanvasElement, plan: MultiCardPl
       ctx.fillStyle = pal.border;
       ctx.fillRect(LEFT, y - height * .76, TEXT_WIDTH, height);
     }
-    ctx.fillStyle = kind === 'quote' || (cover && kind === 'paragraph') ? pal.muted : pal.text;
+    ctx.fillStyle = kind === 'toc-title' ? pal.accent
+      : kind === 'quote' || (cover && kind === 'paragraph') ? pal.muted : pal.text;
     ctx.fillText(text, x, y, WIDTH - LEFT - x);
     for (const [from, to] of line.strikes ?? []) {
       const left = ctx.measureText(text.slice(0, from)).width;

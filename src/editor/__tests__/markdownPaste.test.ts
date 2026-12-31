@@ -1,4 +1,4 @@
-import { afterEach, expect, it, vi } from 'vitest';
+import { afterEach, describe, expect, it, vi } from 'vitest';
 import { undoDepth } from '@tiptap/pm/history';
 import { CellSelection } from '@tiptap/pm/tables';
 import type { Transaction } from '@tiptap/pm/state';
@@ -670,4 +670,103 @@ it('紧排混排的普通列表与任务列表粘贴后分别渲染为普通项�
   expect(editor.state.doc.lastChild.firstChild.attrs.checked).toBe(true);
   expect(view.dom.querySelectorAll('ul[data-type="taskList"] > li[data-checked="true"]')).toHaveLength(1);
   expect(host.getMarkdown()).toBe('- 第一项\n\n- [x] 已完成任务\n');
+});
+
+describe('目录标记粘贴识别', () => {
+  it('单独一行 [toc] / [TOC] 以及整段含目录标记的 Markdown 都识别为目录块', () => {
+    expect(looksLikeMarkdown('[toc]')).toBe(true);
+    expect(looksLikeMarkdown('[TOC]')).toBe(true);
+    expect(looksLikeMarkdown('# 标题\n\n[TOC]\n\n## 小节')).toBe(true);
+
+    const single = setup();
+    expect(single.paste('[toc]')).toBe(true);
+    expect(single.editor.state.doc.childCount).toBe(1);
+    expect(single.editor.state.doc.firstChild?.type.name).toBe('toc');
+    expect(single.view.dom.querySelector('.md-toc-block')).not.toBeNull();
+    expect(single.view.dom.querySelector('.md-toc-empty')?.textContent).toContain('文档中暂无标题');
+
+    const full = setup();
+    expect(full.paste('# 标题\n\n[TOC]\n\n## 小节')).toBe(true);
+    expect(full.editor.state.doc.childCount).toBe(3);
+    expect(full.editor.state.doc.child(1).type.name).toBe('toc');
+    expect(full.view.dom.querySelectorAll('.md-toc-block .md-toc-link').length).toBe(2);
+    expect(full.host.getMarkdown()).toContain('[TOC]');
+  });
+
+  it('[toc]: 网址的引用定义不误判为目录块，原文保留为普通文字', () => {
+    const { editor, host, paste, view } = setup();
+    expect(paste('[toc]: https://example.com')).toBe(true);
+    expect(editor.state.doc.firstChild?.type.name).toBe('paragraph');
+    expect(view.dom.querySelector('.md-toc-block')).toBeNull();
+    expect(editor.state.doc.textContent).toBe('[toc]: https://example.com');
+    host.setMarkdown(host.getMarkdown());
+    expect(editor.state.doc.textContent).toBe('[toc]: https://example.com');
+  });
+});
+
+describe('嵌套容器粘贴目录标记', () => {
+  const containers: [string, string, string][] = [
+    ['引用块', '> 文字', '文字'],
+    ['列表项', '- 项', '项'],
+    ['任务项', '- [ ] 项', '项'],
+    ['Callout', '> [!NOTE]\n> 文字', '文字'],
+  ];
+  const countToc = (editor: ReturnType<typeof setup>['editor']) => {
+    let count = 0;
+    editor.state.doc.descendants(node => { if (node.type.name === 'toc') count++; });
+    return count;
+  };
+  const selectTextEnd = (editor: ReturnType<typeof setup>['editor'], text: string) => {
+    let end = -1;
+    editor.state.doc.descendants((node, pos) => {
+      if (node.isText && node.text === text) end = pos + node.text.length;
+    });
+    expect(end).toBeGreaterThan(0);
+    editor.commands.setTextSelection(end);
+  };
+  const snapshot = (editor: ReturnType<typeof setup>['editor']) => {
+    const out: string[] = [];
+    editor.state.doc.descendants(node => {
+      if (node.isText) return;
+      out.push(node.isTextblock ? `${node.type.name}(${node.textContent})` : node.type.name);
+    });
+    return out.join(' > ');
+  };
+
+  it.each(containers)('%s 末尾粘贴纯文本 [toc] 保持普通文字，两轮保存重开一致', (_name, source, text) => {
+    const { host, editor, paste } = setup();
+    host.setMarkdown(source);
+    selectTextEnd(editor, text);
+    paste('[toc]');
+    expect(countToc(editor)).toBe(0);
+    expect(editor.state.doc.textContent).toContain('[toc]');
+    const before = snapshot(editor);
+    for (let round = 0; round < 2; round++) {
+      host.setMarkdown(host.getMarkdown());
+      expect(countToc(editor)).toBe(0);
+      expect(snapshot(editor)).toBe(before);
+    }
+  });
+
+  it.each(containers)('%s 末尾粘贴含 [TOC] 的 Markdown 或目录 HTML 不产生嵌套目录，两轮重开一致', (_name, source, text) => {
+    const variants: [string, string, { html?: string }][] = [
+      ['多行 Markdown', '## 小标题\n\n[TOC]', {}],
+      ['复制的目录节点', '[toc]', { html: '<div data-type="toc" data-raw="[toc]" class="md-toc-block"></div>' }],
+      ['仅目录 HTML', '', { html: '<nav data-type="toc" data-raw="[TOC]"></nav>' }],
+    ];
+    for (const [label, payload, options] of variants) {
+      const { host, editor, paste } = setup();
+      host.setMarkdown(source);
+      selectTextEnd(editor, text);
+      paste(payload, options);
+      expect(countToc(editor), label).toBe(0);
+      expect(editor.state.doc.textContent.toLowerCase(), label).toContain('[toc]');
+      const before = snapshot(editor);
+      for (let round = 0; round < 2; round++) {
+        host.setMarkdown(host.getMarkdown());
+        expect(countToc(editor), `${label} 第${round + 1}轮`).toBe(0);
+        expect(snapshot(editor), `${label} 第${round + 1}轮`).toBe(before);
+      }
+    }
+  });
 });

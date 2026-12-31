@@ -280,6 +280,111 @@ describe('图文卡片排版', () => {
     expect(preview.width).toBe(900);
   });
 
+  it('顶层 [TOC] 展开为静态目录，标题按相对层级缩进', () => {
+    const md = '[TOC]\n\n# 标题\n\n## 小节一\n\n### 细项\n\n正文';
+    const { blocks } = parseMultiCardMarkdown(md);
+    expect(blocks[0]).toEqual({ kind: 'toc-title', text: '目录' });
+    expect(blocks.slice(1, 4).map(b => [b.kind, b.text, b.depth])).toEqual([
+      ['toc-item', '标题', 0], ['toc-item', '小节一', 1], ['toc-item', '细项', 2],
+    ]);
+    expect(blocks.some(b => b.text.includes('[TOC]'))).toBe(false);
+    const lines = build(md).pages.flatMap(p => p.lines);
+    expect(lines.filter(l => l.kind === 'toc-item').map(l => l.x))
+      .toEqual([lines.find(l => l.kind === 'toc-title')!.x + 8, lines.find(l => l.kind === 'toc-title')!.x + 32, lines.find(l => l.kind === 'toc-title')!.x + 56]);
+    expect(lines.find(l => l.kind === 'toc-title')?.text).toBe('目录');
+    expect(lines.some(l => l.text.includes('[TOC]'))).toBe(false);
+  });
+
+  it('无标题时忽略 [TOC]，代码、引用、链接定义和转义写法不误判', () => {
+    const empty = parseMultiCardMarkdown('[TOC]\n\n只有正文');
+    expect(empty.blocks.map(b => b.text)).toEqual(['只有正文']);
+    expect(empty.blocks.some(b => b.kind === 'toc-title' || b.kind === 'toc-item')).toBe(false);
+    const md = [
+      '> [TOC]',
+      '',
+      '- [toc]',
+      '',
+      '[toc]: https://example.com',
+      '',
+      '\\[toc]',
+      '',
+      '```md',
+      '[TOC]',
+      '```',
+      '',
+      '# 真实标题',
+      '',
+      '[toc]',
+    ].join('\n');
+    const { blocks } = parseMultiCardMarkdown(md);
+    // 存在 [toc]: 链接定义时，markdown 不把它当目录标记，所有 [toc] 都保留原文字。
+    expect(blocks.filter(b => b.kind === 'toc-title')).toHaveLength(0);
+    expect(blocks.filter(b => b.kind === 'toc-item')).toHaveLength(0);
+    expect(blocks.filter(b => b.kind === 'heading').map(b => b.text)).toEqual(['真实标题']);
+    expect(blocks.some(b => b.kind === 'quote' && b.text === '[TOC]')).toBe(true);
+    expect(blocks.some(b => b.kind === 'list' && b.text === '[toc]')).toBe(true);
+    expect(blocks.filter(b => b.kind === 'hint')).toHaveLength(1);
+    expect(blocks.filter(b => b.kind === 'paragraph').map(b => b.text))
+      .toEqual(['[toc]: https://example.com', '[toc]', '[toc]']);
+  });
+
+  it.each(['第一段\n[TOC]', '`起始\n[toc]\n结束`', '[开头\n[toc]\n结束](https://example.org)'])(
+    '段落中间的标记留在原文里 %s', source => {
+      const { blocks } = parseMultiCardMarkdown(`# 甲\n\n${source}`);
+      expect(blocks.some(b => b.kind === 'toc-title' || b.kind === 'toc-item')).toBe(false);
+      expect(blocks.map(b => b.text).join('')).toMatch(/\[toc\]/i);
+    },
+  );
+
+  it('列表续行里的 [toc] 保留原文，不再误展开为目录', () => {
+    const withHeading = parseMultiCardMarkdown('# 甲\n\n1. 文字\n   [toc]');
+    expect(withHeading.blocks.map(b => [b.kind, b.text])).toEqual([
+      ['heading', '甲'], ['list', '文字'], ['paragraph', '[toc]'],
+    ]);
+    expect(withHeading.blocks.some(b => b.kind === 'toc-title' || b.kind === 'toc-item')).toBe(false);
+    expect(build('# 甲\n\n1. 文字\n   [toc]').pages.flatMap(p => p.lines).map(l => l.text))
+      .toEqual(['甲', '文字', '[toc]']);
+
+    const noHeading = parseMultiCardMarkdown('1. 文字\n   [toc]');
+    expect(noHeading.blocks.map(b => b.text)).toEqual(['文字', '[toc]']);
+    expect(noHeading.blocks.some(b => b.kind === 'toc-title' || b.kind === 'toc-item')).toBe(false);
+    expect(build('1. 文字\n   [toc]').pages.flatMap(p => p.lines).map(l => l.text)).toEqual(['文字', '[toc]']);
+  });
+
+  it('[toc] 存在链接定义时不展开目录，保留原文字', () => {
+    const exact = parseMultiCardMarkdown('[toc]\n\n[toc]: https://example.org');
+    expect(exact.blocks.some(b => b.kind === 'toc-title' || b.kind === 'toc-item')).toBe(false);
+    expect(exact.blocks.map(b => b.text)).toEqual(['[toc]', '[toc]: https://example.org']);
+
+    const withHeading = parseMultiCardMarkdown('[toc]\n\n[toc]: https://example.org\n\n# 标题');
+    expect(withHeading.blocks.some(b => b.kind === 'toc-title' || b.kind === 'toc-item')).toBe(false);
+    expect(withHeading.blocks.some(b => b.kind === 'heading' && b.text === '标题')).toBe(true);
+  });
+
+  it('含 frontmatter 和 CRLF 换行的顶层 [TOC] 仍按原始行号正常展开', () => {
+    const md = ['---', 'title: 文稿', '---', '', '[TOC]', '', '# 标题', '', '## 小节', '', '正文'].join('\r\n');
+    const { blocks } = parseMultiCardMarkdown(md);
+    expect(blocks.filter(b => b.kind === 'toc-title')).toHaveLength(1);
+    expect(blocks.filter(b => b.kind === 'toc-item').map(b => [b.text, b.depth])).toEqual([['标题', 0], ['小节', 1]]);
+    expect(blocks.some(b => b.text.includes('[TOC]'))).toBe(false);
+  });
+
+  it('五级和六级标题解析为标题节点，字号与行高逐级递减且不露出井号', () => {
+    const md = '# 一级\n\n#### 四级\n\n##### 五级标题\n\n###### 六级标题\n\n正文';
+    const { blocks } = parseMultiCardMarkdown(md);
+    expect(blocks.filter(b => b.kind === 'heading').map(b => [b.level, b.text])).toEqual([
+      [1, '一级'], [4, '四级'], [5, '五级标题'], [6, '六级标题'],
+    ]);
+    const lines = build(md).pages.flatMap(p => p.lines);
+    expect(lines.map(l => l.text)).toEqual(['一级', '四级', '五级标题', '六级标题', '正文']);
+    expect(lines.some(l => l.text.startsWith('#'))).toBe(false);
+    const heights = lines.filter(l => l.kind === 'heading').map(l => l.height);
+    expect(heights).toHaveLength(4);
+    expect(heights[1]).toBeLessThan(heights[0]);
+    expect(heights[2]).toBeLessThan(heights[1]);
+    expect(heights[3]).toBeLessThan(heights[2]);
+  });
+
   it('同一引用内空引用行后的 [!TIP] 以及引用式链接 [!TIP][id] 不误判为提示框', () => {
     const afterBlank = build('> 普通引用\n>\n> [!TIP] 后文').pages.flatMap(p => p.lines).map(l => l.text);
     expect(afterBlank).toContain('[!TIP] 后文');

@@ -4,13 +4,14 @@ import { createDocument, Editor, mergeAttributes, type Range } from '@tiptap/cor
 import { closeHistory, isHistoryTransaction, redoDepth, undoDepth } from '@tiptap/pm/history';
 import type { Node as PMNode } from '@tiptap/pm/model';
 import { isBulkEdit } from './codeHighlight';
-import { AddMarkStep, AttrStep, RemoveMarkStep, ReplaceAroundStep, ReplaceStep } from '@tiptap/pm/transform';
+import { AddMarkStep, AttrStep, Mapping, RemoveMarkStep, ReplaceAroundStep, ReplaceStep } from '@tiptap/pm/transform';
 import { EditorState, Plugin, PluginKey, Selection, TextSelection, type Transaction } from '@tiptap/pm/state';
 import { Decoration, DecorationSet, type EditorView } from '@tiptap/pm/view';
 import StarterKit from '@tiptap/starter-kit';
 import Link, { isAllowedUri as defaultLinkIsAllowedUri } from '@tiptap/extension-link';
 import Placeholder from '@tiptap/extension-placeholder';
-import { createFlashInterruptions, JUMP_FLASH_FADE, JUMP_FLASH_HOLD } from '../ui/jumpFlash';
+import { createFlashInterruptions, flashJumpTargets, JUMP_FLASH_FADE, JUMP_FLASH_HOLD } from '../ui/jumpFlash';
+import { rawHtmlHeadingElement } from '../services/toc';
 import Table from '@tiptap/extension-table';
 import TableRow from '@tiptap/extension-table-row';
 import TableCell from '@tiptap/extension-table-cell';
@@ -19,6 +20,8 @@ import TaskList from '@tiptap/extension-task-list';
 import TaskItem from '@tiptap/extension-task-item';
 import {
   Callout,
+  collectTopLevelHeadings,
+  type TopLevelHeading,
   EnhancedCodeBlock,
   EnhancedHeading,
   HtmlAlignRegion,
@@ -30,7 +33,9 @@ import {
   ResizableImage,
   refreshEditorImages,
   SmartClipboard,
+  TocBlock,
   codeBlockImageBlockedEvent,
+  refreshTocBlockViews,
 } from './extensions';
 import { inTableCell } from './mermaidInsert';
 import { createMarkdownPaste, editorMarkdownHtml } from './markdownPaste';
@@ -105,6 +110,7 @@ function linkHoverHint(href: string): string {
 
 const findHighlightKey = new PluginKey<DecorationSet>('findHighlight');
 const jumpFlashKey = new PluginKey<DecorationSet>('jumpFlash');
+const tocRefreshKey = new PluginKey('tocRefresh');
 const imageAnchorKey = new PluginKey<Map<symbol, number>>('imageAnchors');
 
 /** 插图成功后交给图床后台上传的一张图片：带着节点位置、本地相对路径与一次性凭据 */
@@ -212,11 +218,7 @@ const imageAnchors = new Plugin({
   },
 });
 
-export interface HeadingItem {
-  level: number;
-  text: string;
-  pos: number;
-}
+export type HeadingItem = TopLevelHeading;
 
 export interface EditorHostOptions {
   getSoftLineBreaks?: () => boolean;
@@ -246,6 +248,7 @@ export interface EditorHostOptions {
   onSelectionChange: () => void;
   onOpenCard: (text: string) => void;
   onOpenLink: (href: string) => void;
+  onJumpHeading?: (pos: number, htmlHeadingIndex?: number) => void;
   onToast: (msg: string) => void;
 }
 
@@ -343,6 +346,24 @@ export function createBlueEditor(opts: EditorHostOptions) {
   let tableCtrl: TableToolbarController;
   let bubbleCtrl: BubbleToolbarController;
   let suppressChange = false;
+  let tocRefreshTimer: number | undefined;
+  let resettingEditorState = false;
+  const cancelTocRefresh = () => {
+    if (tocRefreshTimer !== undefined) {
+      window.clearTimeout(tocRefreshTimer);
+      tocRefreshTimer = undefined;
+    }
+  };
+  let pendingMapping = new Mapping();
+  const refreshToc = () => {
+    cancelTocRefresh();
+    pendingMapping = new Mapping();
+    if (!editor.isDestroyed) refreshTocBlockViews(editor.view.dom);
+  };
+  const scheduleTocRefresh = () => {
+    cancelTocRefresh();
+    tocRefreshTimer = window.setTimeout(refreshToc, 220);
+  };
   // 滚动归位令牌：任何主动滚动都会让它自增，使旧的延后归位立即失效
   let scrollSyncToken = 0;
   let typewriterRafId = 0, restoreFrame = 0;
@@ -814,6 +835,11 @@ export function createBlueEditor(opts: EditorHostOptions) {
         onOpenLink: opts.onOpenLink,
       }),
       Callout,
+      TocBlock.configure({
+        onJumpHeading: opts.onJumpHeading,
+        getPendingMapping: () => pendingMapping,
+        refreshViews: refreshToc,
+      }),
       SmartClipboard,
     ],
     editorProps: {
@@ -1117,6 +1143,26 @@ export function createBlueEditor(opts: EditorHostOptions) {
     props: { decorations: (state) => jumpFlashKey.getState(state) },
   }));
 
+  editor.registerPlugin(new Plugin({
+    key: tocRefreshKey,
+    state: {
+      init: () => null,
+      apply(tr) {
+        if (tr.docChanged) pendingMapping.appendMapping(tr.mapping);
+        return null;
+      },
+    },
+    view: () => ({
+      update(view, prevState) {
+        if (resettingEditorState) return;
+        if (view.state.doc !== prevState.doc) scheduleTocRefresh();
+      },
+      destroy() {
+        cancelTocRefresh();
+      },
+    }),
+  }));
+
   slashCtrl = new SlashMenuController(opts.slashMenuEl, editor);
   tableCtrl = new TableToolbarController(opts.tableBarEl, editor);
   bubbleCtrl = new BubbleToolbarController(opts.bubbleBarEl, editor, {
@@ -1147,8 +1193,15 @@ export function createBlueEditor(opts: EditorHostOptions) {
     // 重建 EditorState 会绕过插件 apply 的 docChanged 清理，必须先取消未触发的旧计时器，
     // 否则切稿后旧定时器仍会向新文档同位置派发 out 事务
     resetHeadingFlash();
+    cancelTocRefresh();
     const fresh = EditorState.create({ doc, selection: startTextSelection(doc), plugins: editor.state.plugins });
-    editor.view.updateState(fresh);
+    resettingEditorState = true;
+    try {
+      editor.view.updateState(fresh);
+    } finally {
+      resettingEditorState = false;
+    }
+    refreshToc();
     // 失焦切稿时 ProseMirror 不会改写浏览器原生选区，主动清掉残留高亮避免带进新文档
     const domSel = !editor.view.hasFocus() ? window.getSelection() : null;
     if (domSel && domSel.rangeCount > 0 && !domSel.isCollapsed
@@ -1248,6 +1301,7 @@ export function createBlueEditor(opts: EditorHostOptions) {
     },
     /** 毫秒级载入 Markdown 并重置撤销栈，返回耗时(ms) */
     setMarkdown(md: string, targetScrollTop = 0, cachedDoc?: PMNode): number {
+      cancelTocRefresh();
       const t0 = performance.now();
       let doc = cachedDoc;
       if (!doc || doc.type.schema !== editor.schema) {
@@ -1308,15 +1362,7 @@ export function createBlueEditor(opts: EditorHostOptions) {
       return editorJsonToMarkdown(editor.getJSON());
     },
     getHeadings(): HeadingItem[] {
-      const out: HeadingItem[] = [];
-      editor.state.doc.descendants((node, pos) => {
-        if (node.type.name === 'heading') {
-          const text = node.textBetween(0, node.content.size, ' ', leaf => leaf.type.name === 'hardBreak' ? ' ' : '')
-            .replace(/\s+/g, ' ').trim();
-          if (text) out.push({ level: Number(node.attrs.level || 1), text, pos });
-        }
-      });
-      return out;
+      return collectTopLevelHeadings(editor.state.doc);
     },
     showFindMatch(hit: Range | null): void {
       if (hit) cancelScroll();
@@ -1332,8 +1378,18 @@ export function createBlueEditor(opts: EditorHostOptions) {
         located();
       }
     },
-    scrollToPos(pos: number): void {
+    scrollToPos(pos: number, htmlHeadingIndex?: number): void {
       cancelScroll();
+      if (editor.state.doc.nodeAt(pos)?.type.name === 'rawHtmlBlock') {
+        editor.chain().focus(null, { scrollIntoView: false }).setNodeSelection(pos).run();
+        const block = editor.view.nodeDOM(pos);
+        const heading = htmlHeadingIndex === undefined ? undefined : rawHtmlHeadingElement(block, htmlHeadingIndex);
+        const target = heading ?? block;
+        if (target instanceof Element) target.scrollIntoView?.({ behavior: 'instant', block: 'center' });
+        if (heading) flashJumpTargets([heading]);
+        located();
+        return;
+      }
       editor.chain().focus(null, { scrollIntoView: false }).setTextSelection(Math.min(pos + 1, editor.state.doc.content.size)).run();
       try {
         const domAt = editor.view.domAtPos(Math.min(pos + 1, editor.state.doc.content.size));
@@ -1381,6 +1437,7 @@ export function createBlueEditor(opts: EditorHostOptions) {
       updateTypewriterLine(editor);
     },
     destroy(): void {
+      cancelTocRefresh();
       cancelHeadingFlash();
       headingFlashInterrupts.dispose();
       cancelPendingRawHtmlEdits();

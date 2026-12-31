@@ -9,6 +9,10 @@ import { isAllowedImage as isSafeImage, isValidBase64ImageDataUrl, sanitizeSafeH
 import { fileUrlToLocalPath } from '../ui/paths';
 import { pairAlignBlocks } from '../utils/htmlAlign';
 import { highlightCodeBlocks } from './codeHighlighter';
+import {
+  allocateHeadingIds, assignDomHeadingIdsAndRewriteAnchors, collectDomHeadingItems,
+  collectNonHeadingDomIds, collectNonHeadingHtmlIds, normalizeTocRaw, type TocHeadingItem,
+} from './toc';
 
 // Markdown 图片保留文件 URL，只有显示时才按本地路径读取。原始 HTML 仍用原来的白名单。
 export function isAllowedImage(src: string): boolean {
@@ -91,6 +95,7 @@ function createEpubRenderState(): EpubRenderState {
 }
 
 interface RenderEnv {
+  disableToc?: boolean;
   rawHtmlBlocks: string[];
   mathToNodes: boolean;
   softBreakMode: 'preserve' | 'break' | 'join' | 'legacy';
@@ -219,6 +224,40 @@ mdHtmlParser.block.ruler.before('hr', 'frontmatter', (state, start, end, silent)
   return false;
 });
 mdHtmlParser.renderer.rules.frontmatter = (tokens, i) => rawBlockMarker(tokens[i].content);
+
+mdHtmlParser.block.ruler.after('frontmatter', 'toc_block', (state, start, _end, silent) => {
+  if (state.env?.disableToc || state.level || state.parentType !== 'root' || state.sCount[start] >= 4 ||
+      state.env?.references?.[state.md.utils.normalizeReference('toc')]) return false;
+  const from = state.bMarks[start] + state.tShift[start];
+  if (state.src[from] !== '[') return false;
+  const end = state.skipSpacesBack(state.eMarks[start], from);
+  if (end - from !== 5) return false;
+  const raw = state.src.slice(from, end);
+  if (!/^\[toc\]$/i.test(raw)) return false;
+  if (silent) return true;
+  const token = state.push('toc_block', 'div', 0);
+  token.content = raw;
+  token.map = [start, start + 1];
+  state.line = start + 1;
+  return true;
+});
+// 后文定义了同名引用时，让块解析器按完整原文重新判断段落和 Setext 标题。
+mdHtmlParser.core.ruler.after('block', 'toc_reference_guard', state => {
+  if (!state.env?.references?.[state.md.utils.normalizeReference('toc')] ||
+      !state.tokens.some(token => token.type === 'toc_block')) return;
+  // 第二次解析会重新登记这些脚注，不能把它们误判为重复定义。
+  for (const token of state.tokens) {
+    if (token.type === 'epub_footnote_def') state.env.epubState.footnoteDefs.delete(token.meta.label);
+  }
+  state.tokens = [];
+  state.md.block.parse(state.src, state.md, state.env, state.tokens);
+});
+
+mdHtmlParser.renderer.rules.toc_block = (tokens, i) => {
+  const token = tokens[i];
+  const line = token.attrGet('data-source-line');
+  return `<div data-type="toc" data-raw="${normalizeTocRaw(token.content)}"${line ? ` data-source-line="${line}"` : ''}></div>`;
+};
 
 // 两条分隔线紧夹着一行提示时，单独解析正文，避免末尾的 --- 把它变成 Setext 标题。
 mdHtmlParser.block.ruler.before('lheading', 'separated_note', (state, start, end, silent) => {
@@ -364,10 +403,22 @@ mdHtmlParser.inline.ruler.before('escape', 'math_inline', (state, silent) => {
   }
   return true;
 });
-mdHtmlParser.renderer.rules.math_inline = (tokens, i) => {
+// 关闭公式排版时也用同一行内规则读取标题，正文仍按原来的纯文本方式输出。
+mdHtmlParser.core.ruler.after('inline', 'heading_math_source', state => {
+  if (state.env.mathToNodes !== false) return;
+  for (let i = 0; i < state.tokens.length - 1; i++) {
+    if (state.tokens[i].type !== 'heading_open') continue;
+    const inline = state.tokens[i + 1];
+    if (inline.type !== 'inline' || !(inline.content.includes('$') || inline.content.includes('\\('))) continue;
+    inline.children = [];
+    state.md.inline.parse(inline.content, state.md, { ...state.env, mathToNodes: true }, inline.children);
+  }
+});
+mdHtmlParser.renderer.rules.math_inline = (tokens, i, _options, env: RenderEnv) => {
   const { markup, content } = tokens[i];
   const delim = markup === '$' ? '' : ' data-delim="paren"';
-  return `<span data-type="math-inline"${delim} data-latex="${escapeAttr(content.slice(markup.length, -markup.length))}"></span>`;
+  const source = env.mathToNodes ? '' : mdHtmlParser.utils.escapeHtml(content);
+  return `<span data-type="math-inline"${delim} data-latex="${escapeAttr(content.slice(markup.length, -markup.length))}">${source}</span>`;
 };
 
 const blockTag = new RegExp(`^</?(?:${htmlBlocks.join('|')}|pre|script|style|textarea)(?:\\s|/?>|$)`, 'i');
@@ -794,8 +845,8 @@ function backtickFence(text: string, minLen: number): string {
   return '`'.repeat(Math.max(minLen, maxRun + 1));
 }
 
-// EPUB 模式按标签深度配对嵌套的 details 或 picture，整块交给后续展开处理
-function stashBalancedBlocks(input: string, tagName: string, stash: (raw: string) => string): string {
+// 按标签深度配对嵌套的 details，保留块起点供源码行号换算。
+function stashBalancedBlocks(input: string, tagName: string, stash: (raw: string, offset: number) => string): string {
   const tag = new RegExp(`<${tagName}\\b[^>]*>|<\\/${tagName}\\s*>`, 'gi');
   let out = '';
   let last = 0;
@@ -809,7 +860,7 @@ function stashBalancedBlocks(input: string, tagName: string, stash: (raw: string
     } else if (depth > 0) {
       depth--;
       if (depth === 0 && blockStart >= 0) {
-        out += input.slice(last, blockStart) + stash(input.slice(blockStart, tag.lastIndex));
+        out += input.slice(last, blockStart) + stash(input.slice(blockStart, tag.lastIndex), blockStart);
         last = tag.lastIndex;
         blockStart = -1;
       }
@@ -819,23 +870,14 @@ function stashBalancedBlocks(input: string, tagName: string, stash: (raw: string
   return out;
 }
 
-/**
- * Markdown 公共渲染管线：提取 raw HTML 块，再用带 html:true 的 markdown-it 解析
- * 数学公式是否转成自定义节点由 mathToNodes 控制，纯净预览保持一致的历史行为
- */
-function renderMarkdownCore(
-  markdown: string,
-  mathToNodes: boolean,
-  track = false,
-  softBreakMode: RenderEnv['softBreakMode'] = 'legacy',
-  epubState?: EpubRenderState,
-): string {
+// 编辑器、导出和源码大纲共用同一套代码保护、折叠块和空锚点处理。
+function prepareMarkdownSource(markdown: string, mathToNodes: boolean, track: boolean) {
   let pre = markdown.replace(/\r\n?/g, '\n');
   // 每次替换只扫描一次原串。临时空行归到块首，块后的换行接回原文末行。
   let lines = track ? pre.split('\n').map((_, i) => i) : [];
-  function replace(pattern: RegExp, render: (text: string, group?: string) => string, restore = false) {
+  function replace(pattern: RegExp | 'details', render: (text: string, group?: string) => string, restore = false) {
     if (!track) {
-      pre = pre.replace(pattern, render);
+      pre = pattern === 'details' ? stashBalancedBlocks(pre, pattern, text => render(text)) : pre.replace(pattern, render);
       return;
     }
     let cursor = 0, row = 0;
@@ -847,17 +889,18 @@ function renderMarkdownCore(
         if (copy) next.push(lines[row]);
       }
     }
-    const result = pre.replace(pattern, (text, ...args) => {
-      const start = args[args.length - 2];
+    function tracked(text: string, start: number, group?: string) {
       advance(start, true);
       const line = lines[row];
-      const out = render(text, args[0]);
+      const out = render(text, group);
       advance(start + text.length, false);
       let delta = 0;
       for (const ch of out) if (ch === '\n') next.push(restore ? line + ++delta : line);
       if (!restore && out.endsWith('\n')) next[next.length - 1] = lines[row];
       return out;
-    });
+    }
+    const result = pattern === 'details' ? stashBalancedBlocks(pre, pattern, tracked)
+      : pre.replace(pattern, (text, ...args) => tracked(text, args[args.length - 2], args[0]));
     advance(pre.length, true);
     lines = next;
     pre = result;
@@ -889,14 +932,26 @@ function renderMarkdownCore(
     rawHtmlBlocks.push(restoreCodeSlots(m, codeSlots));
     return `\n\n@@BLUE_HTML_BLOCK_${rawHtmlBlocks.length - 1}@@\n\n`;
   };
-  if (epubState) pre = stashBalancedBlocks(pre, 'details', stashRaw);
-  else replace(/<details\b[^>]*>[\s\S]*?<\/details>/gi, stashRaw);
+  replace('details', stashRaw);
   // 单独的 <a id="..."></a> 会被 markdown-it 当行内 HTML，这里升级成轻量 raw 块
-  replace(/^[ \t]*<a\b[^>]*>\s*<\/a>[ \t]*$/gim, stashRaw);
+  replace(/^[ \t]*<a\b(?:[^'"<>]|"[^"]*"|'[^']*')*>\s*<\/a>[ \t]*$/gim, stashRaw);
 
   // 3. 还原受保护的代码，交给 markdown-it 解析。
   replace(/@@BLUE_CODE_(\d+)@@/g, (_m, idx) => codeSlots[Number(idx)] ?? '', true);
+  return { pre, lines, rawHtmlBlocks };
+}
+
+function renderMarkdownCore(
+  markdown: string,
+  mathToNodes: boolean,
+  track = false,
+  softBreakMode: RenderEnv['softBreakMode'] = 'legacy',
+  epubState?: EpubRenderState,
+  disableToc = false,
+): string {
+  const { pre, lines, rawHtmlBlocks } = prepareMarkdownSource(markdown, mathToNodes, track);
   const env: RenderEnv = {
+    disableToc,
     rawHtmlBlocks,
     mathToNodes,
     softBreakMode,
@@ -908,6 +963,7 @@ function renderMarkdownCore(
     // 注释跟在块外面，公式换节点、代码围栏和原始 HTML 都不会吞掉它。
     const marked = tokens.flatMap(token => {
       if (!token.map || token.level || token.hidden || !token.block || token.nesting < 0 || token.type === 'inline') return [token];
+      if (token.type === 'toc_block') token.attrSet('data-source-line', String(lines[token.map[0]] + 1));
       const marker = Object.create(token);
       marker.content = `blue-line:${lines[token.map[0]]}`;
       marker.type = 'split_marker';
@@ -930,16 +986,139 @@ function renderMarkdownCore(
   return html;
 }
 
+function parseOutline(markdown: string) {
+  // 普通文档直接使用 markdown-it 的行号，仅在可能替换原始块时建立映射。
+  const { pre, lines, rawHtmlBlocks } = /<(?:details|a)\b/i.test(markdown)
+    ? prepareMarkdownSource(markdown, true, true) : { pre: markdown, lines: [], rawHtmlBlocks: [] };
+  const tokens = mdHtmlParser.parse(pre, { mathToNodes: true, softBreakMode: 'join' });
+  return { tokens, rawHtmlBlocks, sourceLine: (line: number) => lines[line] ?? line };
+}
+
+/** 只返回文档顶层的目录标记，源码行号从 0 开始。 */
+export function extractTopLevelTocLines(markdown: string): Set<number> {
+  const { tokens, sourceLine } = parseOutline(markdown);
+  const lines = new Set<number>();
+  for (const token of tokens) {
+    if (token.type === 'toc_block' && token.level === 0 && token.map) lines.add(sourceLine(token.map[0]));
+  }
+  return lines;
+}
+
+// 只在源码定位用的副本里借用白名单属性记下标签位置。浏览器保留第一个同名属性，
+// 清洗后仍能找到原标签，注释、代码、被转义的行内标签都不会成为定位目标。
+function sourceHtmlFragment(raw: string) {
+  const tags = /<!--[\s\S]*?-->|<([a-z][\w:-]*)(?:[^'"<>]|"[^"]*"|'[^']*')*>/gi;
+  const lines = raw.split('\n');
+  const positions = new Map<string, { row: number; column: number }>();
+  let row = 0, start = 0;
+  const marked = raw.replace(tags, (tag, name: string | undefined, offset: number) => {
+    if (!name || (!/^h[1-6]$/i.test(name) && !/\s(?:id|name)\s*=/i.test(tag))) return tag;
+    while (start + lines[row].length < offset) start += lines[row++].length + 1;
+    const key = `blue-source-${offset}`;
+    positions.set(key, { row, column: offset - start });
+    return `<${name} title="${key}"${tag.slice(name.length + 1)}`;
+  });
+  const tpl = document.createElement('template');
+  tpl.innerHTML = renderRawHtmlPreview(marked);
+  const position = (el: Element) => positions.get(el.getAttribute('title') ?? '');
+  return { fragment: tpl.content, lines, position };
+}
+
+/** 返回手写标签的起始偏移。直接读取原文，保留 CRLF 和缩进占用的字符数。 */
+export function findSourceExplicitAnchorOffset(markdown: string, rawAnchor: string): number {
+  if (!/\s(?:id|name)\s*=/i.test(markdown)) return -1;
+  let anchor = rawAnchor.trim().replace(/^#/, '');
+  try { anchor = decodeURIComponent(anchor); } catch { /* 不完整的百分号按原文匹配 */ }
+  if (!anchor) return -1;
+  const key = anchor.normalize('NFC').toLowerCase();
+  const starts = [0];
+  for (const match of markdown.matchAll(/\r\n?|\n/g)) starts.push(match.index + match[0].length);
+  let fallback = -1;
+  const { tokens, rawHtmlBlocks, sourceLine } = parseOutline(markdown);
+  for (const token of tokens) {
+    if (!token.map) continue;
+    // 正文只还原块级 HTML 和单独保存的折叠块、空锚点，其余行内 HTML 按文字显示。
+    const slot = token.type === 'inline' && /^@@BLUE_HTML_BLOCK_(\d+)@@$/.exec(token.content);
+    const raw = slot ? rawHtmlBlocks[Number(slot[1])] : token.type === 'html_block' ? token.content : '';
+    if (!raw || !/\s(?:id|name)\s*=/i.test(raw)) continue;
+    const { fragment, lines, position } = sourceHtmlFragment(raw);
+    for (const el of fragment.querySelectorAll('[id],a[name]')) {
+      const values = [el.id, el.matches('a') ? el.getAttribute('name') : null];
+      const location = position(el);
+      if (!location || !values.some(value => value?.normalize('NFC').toLowerCase() === key)) continue;
+      const row = sourceLine(token.map[0]) + location.row;
+      // 引用和列表的前缀不在 token.content 中，按原文行补回。
+      const prefix = markdown.slice(starts[row], starts[row + 1]).indexOf(lines[location.row]);
+      if (prefix < 0) continue;
+      const pos = starts[row] + prefix + location.column;
+      if (values.includes(anchor)) return pos;
+      if (fallback < 0) fallback = pos;
+    }
+  }
+  return fallback;
+}
+
+export function extractTopLevelParagraphs(markdown: string) {
+  const { tokens, sourceLine } = parseOutline(markdown);
+  return tokens.flatMap((token, index) => {
+    if (token.type !== 'paragraph_open' || token.level || !token.map) return [];
+    const inline = tokens[index + 1];
+    if (/^@@BLUE_HTML_BLOCK_\d+@@$/.test(inline.content)) return [];
+    const text = (inline.children ?? []).map(child => {
+      if (child.type === 'softbreak' || child.type === 'hardbreak' ||
+          (child.type === 'html_inline' && inlineBr.test(child.content))) return ' ';
+      return ['text', 'code_inline', 'math_inline'].includes(child.type) ? child.content : '';
+    }).join('').replace(/\s+/g, ' ').trim();
+    return text ? [{ text, sourceLine: sourceLine(token.map[0]) }] : [];
+  });
+}
+
+export function extractMarkdownHeadings(markdown: string): TocHeadingItem[] {
+  const { tokens, rawHtmlBlocks, sourceLine } = parseOutline(markdown);
+  const reservedIds = new Set<string>();
+  // 空锚点与折叠块已独立保存，代码里的同名示例不会出现在这里。
+  for (const raw of rawHtmlBlocks) {
+    for (const id of collectNonHeadingHtmlIds(renderRawHtmlPreview(raw))) reservedIds.add(id);
+  }
+  const headings: TocHeadingItem[] = [];
+  tokens.forEach((token, i) => {
+    if (!token.map) return;
+    const line = sourceLine(token.map[0]) + 1;
+    if (token.type === 'html_block') {
+      const { fragment, position } = sourceHtmlFragment(token.content);
+      for (const id of collectNonHeadingDomIds(fragment)) reservedIds.add(id);
+      for (const { element, text, existingId } of collectDomHeadingItems(fragment)) {
+        const row = token.map[0] + (position(element)?.row ?? 0);
+        if (!token.level) headings.push({ level: Number(element.tagName.slice(1)), text, id: existingId, line: sourceLine(row) + 1 });
+        else if (existingId) reservedIds.add(existingId);
+      }
+      return;
+    }
+    if (token.type !== 'heading_open' || token.level !== 0) return;
+    const text = tokens[i + 1].children?.map(child => {
+      if (child.type === 'softbreak' || child.type === 'hardbreak' ||
+          (child.type === 'html_inline' && inlineBr.test(child.content))) return ' ';
+      if (child.type === 'math_inline') return child.content.slice(child.markup.length, -child.markup.length);
+      return child.type === 'image' ? '' : child.content;
+    }).join('').replace(/\s+/g, ' ').trim();
+    if (text) headings.push({ level: Number(token.tag.slice(1)), text, line, id: token.attrGet('id') ?? '' });
+  });
+  const ids = allocateHeadingIds(headings.map(({ text, id }) => ({ text, existingId: id })), reservedIds);
+  headings.forEach((heading, i) => { heading.id = ids[i]; });
+  return headings;
+}
+
+function firstListContent(el: Element) {
+  return [...el.childNodes].find(node => node.nodeType !== Node.TEXT_NODE || node.nodeValue?.trim());
+}
+
 // 松散列表的正文包在段落里，前面可能有换行。只认本项开头的标记。
 // 编辑器、纯净 HTML 与长图导出共用同一套任务列表识别规则。
 export function upgradeTaskLists(root: ParentNode): void {
-  const firstContent = (el: Element) => [...el.childNodes].find(node =>
-    node.nodeType !== Node.TEXT_NODE || node.nodeValue?.trim()
-  );
   root.querySelectorAll('ul').forEach((ul) => {
     const items = [...ul.children].filter(c => c.tagName === 'LI').map(li => {
-      const first = firstContent(li);
-      const text = first?.nodeName === 'P' ? firstContent(first as Element) : first;
+      const first = firstListContent(li);
+      const text = first?.nodeName === 'P' ? firstListContent(first as Element) : first;
       const separator = text?.nextSibling?.nodeName === 'BR' ? text.nextSibling : null;
       const marker = text?.nodeValue?.match(separator ? /^\s*\[([ xX])\](?:\s+|$)/ : /^\s*\[([ xX])\]\s+/);
       return { li, text, marker, separator };
@@ -978,6 +1157,11 @@ function buildEditorHtml(markdown: string): string {
   // 松散列表的正文包在段落里，前面可能有换行。只认本项开头的标记。
   upgradeTaskLists(tpl.content);
 
+  // ListItem 必须以段落开头。紧凑列表可能直接以文字开头，不能只看首个元素。
+  for (const li of tpl.content.querySelectorAll('li')) {
+    const first = firstListContent(li);
+    if (first && /^H[1-6]$/.test(first.nodeName)) li.prepend(document.createElement('p'));
+  }
   upgradeCallouts(tpl.content, true);
   // 显式 P 在解析结束时仍会被裁掉尾空格。让解析器在保留空白的块中自动生成段落。
   if (markdown.includes(inlineSpace)) {
@@ -1308,7 +1492,7 @@ function serializeTable(node: JSONContent): string {
   return [padRow(matrix[0]), padRow(dividers, '---'), ...matrix.slice(1).map(row => padRow(row))].join('\n');
 }
 
-function serializeBlocks(nodes?: JSONContent[], indent = '', blockLines?: BlockLine[]): string {
+function serializeBlocks(nodes?: JSONContent[], indent = '', blockLines?: BlockLine[], topLevel = false): string {
   if (!nodes || !nodes.length) return '';
   const parts: string[] = [];
 
@@ -1335,8 +1519,13 @@ function serializeBlocks(nodes?: JSONContent[], indent = '', blockLines?: BlockL
         parts.push(`${'#'.repeat(lv)} ${body}`);
         break;
       }
+      case 'toc': {
+        parts.push(normalizeTocRaw(n.attrs?.raw));
+        break;
+      }
       case 'paragraph': {
-        parts.push(serializeParagraph(n.content));
+        const text = serializeParagraph(n.content);
+        parts.push(topLevel && /^[ \t]*\[toc\][ \t]*$/i.test(text) ? text.replace('[', '\\[') : text);
         break;
       }
       case 'codeBlock': {
@@ -1442,6 +1631,12 @@ function serializeListItem(li: JSONContent, prefix: string, indent: string): str
   const continuation = indent + ' '.repeat(prefix.startsWith('- ') ? 2 : prefix.length);
   const lines: string[] = [];
   children.forEach((child, idx) => {
+    // 编辑器为列表开头的标题补了空段，保存时把标题接回列表标记同一行。
+    if (idx === 1 && li.type === 'listItem' && child.type === 'heading' &&
+        children[0].type === 'paragraph' && !children[0].content?.length) {
+      lines[0] += serializeBlocks([child]).replace(/\n/g, `\n${continuation}`);
+      return;
+    }
     // 非 1 起始的列表不能直接打断段落，紧跟段落的 --- 会把它变成标题。
     if (children[idx - 1]?.type === 'paragraph' && (child.type === 'horizontalRule' ||
       (child.type === 'orderedList' && Number(child.attrs?.start ?? 1) !== 1))) lines.push('');
@@ -1464,7 +1659,7 @@ function serializeListItem(li: JSONContent, prefix: string, indent: string): str
 }
 
 export function editorJsonToMarkdown(doc: JSONContent): string {
-  const text = serializeBlocks(doc.content || []);
+  const text = serializeBlocks(doc.content, '', undefined, true);
   return text ? `${text}\n` : '';
 }
 
@@ -1473,7 +1668,7 @@ export interface PreviewAnchor { element: Element; line: number }
 
 export function serializeWithLines(doc: JSONContent) {
   const blockLines: BlockLine[] = [];
-  const text = serializeBlocks(doc.content, '', blockLines);
+  const text = serializeBlocks(doc.content, '', blockLines, true);
   return { markdown: text ? `${text}\n` : '', blockLines };
 }
 
@@ -1505,7 +1700,10 @@ export function matchSourceBlocks(markdown: string, doc: JSONContent): BlockLine
     const normalized = text.replace(/\s+/g, '');
     return type && (normalized || type === 'horizontalRule') ? `${type}:${normalized}` : '';
   };
+  // 多处目录的内容相同，按出现顺序配对，其他重复块仍然跳过。
+  let sourceToc = 0, targetToc = 0;
   const blocks = takeAnchors(tpl.content).map(({ element, line }) => {
+    if (element.matches('[data-type="toc"]')) return { line, id: `toc:${sourceToc++}` };
     const tag = element.tagName;
     let type = /^H[1-6]$/.test(tag) ? 'heading' : types[tag];
     let text = element.textContent || '';
@@ -1519,7 +1717,8 @@ export function matchSourceBlocks(markdown: string, doc: JSONContent): BlockLine
     return { line, id: element.querySelector('img') ? '' : key(type, text) };
   });
   const content = (node: JSONContent): string => node.text ?? node.content?.map(content).join('') ?? '';
-  const keys = (doc.content || []).map(n => key(n.type, n.attrs?.raw ?? n.attrs?.latex ?? content(n)));
+  const keys = (doc.content || []).map(n => n.type === 'toc' ? `toc:${targetToc++}`
+    : key(n.type, n.attrs?.raw ?? n.attrs?.latex ?? content(n)));
   // 两边都只出现一次才允许匹配；遇到图片拆段时，在附近重新找下一块。
   function unique(ids: string[]) {
     const seen = new Map<string, number>();
@@ -1558,7 +1757,7 @@ export function renderRawHtmlPreview(
     const summary = summaryMatch ? summaryMatch[1] : '详情';
     const bodyMarkdown = summaryMatch ? inner.replace(summaryMatch[0], '') : inner;
     const bodyHtml = bodyMarkdown.trim()
-      ? markdownToCleanHtml(bodyMarkdown, { resolveImgSrc, softLineBreaks })
+      ? markdownToCleanHtml(bodyMarkdown, { resolveImgSrc, softLineBreaks, disableToc: true, tocMode: 'placeholder' })
       : '';
     const cleaned = sanitizeSafeHtml(
       `<details${attrs}><summary>${summary}</summary><div class="raw-details-body">${bodyHtml}</div></details>`,
@@ -1575,6 +1774,10 @@ export function renderRawHtmlPreview(
 }
 
 interface CleanOptions {
+  disableToc?: boolean;
+  tocMode?: 'linked' | 'plain' | 'placeholder';
+  /** 为渲染出的块附加从 1 开始的原文行号。 */
+  sourceLines?: boolean;
   resolveImgSrc?: (src: string) => string;
   renderMath?: boolean;
   softLineBreaks?: boolean;
@@ -1604,6 +1807,7 @@ export function markdownToEpubFragment(markdown: string, softLineBreaks?: boolea
     highlightCode: false,
     softLineBreaks,
     epub: true,
+    tocMode: 'placeholder',
     epubState: state,
   });
   finalizeEpubFragment(tpl.content, state);
@@ -1822,7 +2026,7 @@ function buildEpubRawBlock(raw: string, opts: CleanOptions): DocumentFragment {
   if (bodyMarkdown.trim()) {
     const state = opts.epubState!;
     const innerTpl = cleanTemplate(bodyMarkdown, {
-      ...opts, epub: true, epubState: { ...state, rejectedRefs: new Set(state.rejectedRefs) },
+      ...opts, disableToc: true, epub: true, epubState: { ...state, rejectedRefs: new Set(state.rejectedRefs) },
     });
     bodyWrap.appendChild(innerTpl.content);
   }
@@ -1885,7 +2089,8 @@ function cleanTemplate(markdown: string, opts: CleanOptions, anchors?: PreviewAn
   if (opts.epub && !opts.epubState) opts = { ...opts, epubState: createEpubRenderState() };
   const epubState = opts.epub ? opts.epubState : undefined;
   const mode = opts.softLineBreaks === undefined ? 'legacy' : opts.softLineBreaks ? 'break' : 'join';
-  const html = renderMarkdownCore(markdown, !!opts.renderMath, !!anchors, mode, epubState);
+  if (opts.sourceLines) anchors ??= [];
+  const html = renderMarkdownCore(markdown, !!opts.renderMath, !!anchors, mode, epubState, opts.disableToc);
   const tpl = document.createElement('template');
   tpl.innerHTML = html;
   if (opts.decorateTasks) decorateTaskLists(tpl.content);
@@ -1921,6 +2126,23 @@ function cleanTemplate(markdown: string, opts: CleanOptions, anchors?: PreviewAn
     }
     el.replaceWith(frag.content);
   });
+  if (opts.epub || opts.tocMode === 'placeholder') {
+    tpl.content.querySelectorAll('div[data-type="toc"]').forEach(node => node.removeAttribute('data-raw'));
+  } else {
+    assignDomHeadingIdsAndRewriteAnchors(tpl.content, { rewriteLinks: true, tocMode: opts.tocMode ?? 'linked' });
+    // 目录占位被替换后，分屏滚动要指向新节点。没有标题的空目录由调用方过滤。
+    if (anchors) {
+      const tocByLine = new Map<number, Element>();
+      tpl.content.querySelectorAll('nav[data-type="toc"][data-source-line]').forEach(nav => {
+        tocByLine.set(Number(nav.getAttribute('data-source-line')) - 1, nav);
+        if (!opts.sourceLines) nav.removeAttribute('data-source-line');
+      });
+      for (const anchor of anchors) {
+        const nav = tocByLine.get(anchor.line);
+        if (nav && anchor.element.matches('div[data-type="toc"]')) anchor.element = nav;
+      }
+    }
+  }
   if (opts.renderMath && !opts.epub) {
     tpl.content.querySelectorAll<HTMLElement>('[data-latex]').forEach((el) => {
       const displayMode = el.dataset.type === 'math-block';
@@ -1939,6 +2161,9 @@ function cleanTemplate(markdown: string, opts: CleanOptions, anchors?: PreviewAn
       const anchor = byElement.get(table);
       if (anchor) anchor.element = wrap;
     });
+  }
+  if (opts.sourceLines) {
+    for (const { element, line } of anchors) element.setAttribute('data-source-line', String(line + 1));
   }
   if (opts.highlightCode) highlightCodeBlocks(tpl.content);
   inlineBadgeRows(tpl.content);

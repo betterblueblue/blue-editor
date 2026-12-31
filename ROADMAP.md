@@ -4,7 +4,7 @@
 
 ## 当前节奏
 
-`v1.15.2` 已发布。补全了 GitHub 五种官方警示框并支持在排版正文里直接手打生成，表格排版、防误删与打印导出、查找替换、AI 批注和导出提示也全面打磨得更顺手。现在可以在原文旁写批注，逐轮核对改稿，也能把长文做成一组 3:4 图文卡片。后续安排会参考 [GitHub Issues](https://github.com/betterblueblue/blue-editor/issues) 里的反馈。
+`v1.16.0` 已发布。新增文档内 `[TOC]` 自动目录，编辑区实时显示并支持点击跳转，单文件 HTML、打印/PDF、Word、EPUB、复制到公众号/知乎/掘金、长图和多页图文卡片都会自动展开；侧边栏大纲、`Ctrl/⌘+J` 沉浸目录、源码大纲与正文目录的标题识别和跳转也统一打磨，多页 3:4 图文卡片补齐五、六级标题排版。后续安排会参考 [GitHub Issues](https://github.com/betterblueblue/blue-editor/issues) 里的反馈。
 
 ## 最近已完成（v1.15.0）
 

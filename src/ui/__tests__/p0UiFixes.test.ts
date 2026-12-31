@@ -325,7 +325,7 @@ describe('H4 发布操作与预览使用同一份稿件', () => {
     });
     expect(html).toHaveBeenCalledWith('A.md', '## 原稿 A', '/A/A.md');
     expect(print).toHaveBeenCalledWith('A.md', '## 原稿 A', '/A/A.md', expect.objectContaining({ textContent: '原稿 A' }));
-    expect(pdf).toHaveBeenCalledWith(expect.stringContaining('<h2>原稿 A</h2>'), 'A.pdf');
+    expect(pdf).toHaveBeenCalledWith(expect.stringContaining('<h2 id="原稿-a">原稿 A</h2>'), 'A.pdf');
     expect(getMarkdown).toHaveBeenCalledOnce();
   });
 

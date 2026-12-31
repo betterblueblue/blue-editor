@@ -88,6 +88,9 @@
   --callout-warning: var(--ui-warn);
   --callout-important: #6842A2;
   --callout-caution: var(--ui-danger);
+  --toc-surface: color-mix(in srgb, var(--ui-card) 86%, var(--ui-panel));
+  --toc-border: color-mix(in srgb, var(--ui-border) 78%, var(--ui-text2));
+  --toc-title: color-mix(in srgb, var(--ui-accent) 65%, var(--ui-heading));
 
   --hljs-comment: #586E80;
   --hljs-keyword: #703DA9;

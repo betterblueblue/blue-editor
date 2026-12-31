@@ -2,6 +2,7 @@
 
 import katex from 'katex';
 import { markdownToEpubFragment } from './markdown';
+import { buildTocHtml, type TocHeadingItem } from './toc';
 import { isMermaidLanguage } from './mermaid';
 import { createDiagramPngBatch } from './mermaidExport';
 import {
@@ -90,13 +91,14 @@ const DROP_TAGS = new Set([
 const ALLOWED_TAGS = new Set([
   'h1', 'h2', 'h3', 'h4', 'h5', 'h6', 'p', 'div', 'span', 'strong', 'em', 'b', 'i', 'u', 's', 'del', 'small',
   'mark', 'kbd', 'sub', 'sup', 'blockquote', 'ul', 'ol', 'li', 'pre', 'code', 'table', 'caption', 'thead',
-  'tbody', 'tfoot', 'tr', 'th', 'td', 'figure', 'figcaption', 'a', 'img', 'hr', 'br', 'section', 'aside',
+  'tbody', 'tfoot', 'tr', 'th', 'td', 'figure', 'figcaption', 'a', 'img', 'hr', 'br', 'section', 'aside', 'nav',
 ]);
 
 const ALLOWED_CLASSES = new Set([
   'center', 'blue-img-row', 'callout', 'callout-head', 'raw-details-body', 'tasks', 'task-mark', 'note',
   'display-math', 'math-inline', 'diagram', 'formula-source-link', 'formula-back', 'formula-section',
   'footnote-backlinks', 'blue-img-placeholder', 'notes', 'notes-title',
+  'md-toc', 'md-toc-title', 'md-toc-list', 'md-toc-item', 'md-toc-link',
 ]);
 
 function sanitizeClasses(el: Element): string[] {
@@ -165,6 +167,14 @@ function cleanInto(source: ParentNode, target: Node, sources: WeakMap<Element, s
     if (node.nodeType !== Node.ELEMENT_NODE) continue;
     const el = node as Element;
     const tag = el.tagName.toLowerCase();
+
+    // 目录占位只保留位置，等章节标题锚点分配完成后再统一展开。
+    if (el.getAttribute('data-type') === 'toc') {
+      const placeholder = doc.createElement('div');
+      placeholder.setAttribute('data-epub-toc', '1');
+      target.appendChild(placeholder);
+      continue;
+    }
 
     // 脚注引用标记：地址与编号由后续锚点阶段补齐
     if (tag === 'sup' && el.hasAttribute('data-epub-noteref')) {
@@ -774,7 +784,7 @@ function sameTarget(a: AnchorTarget | undefined, b: AnchorTarget): boolean {
 }
 
 interface AnchorIndex {
-  resolveFragment(rawFragment: string): AnchorTarget | null;
+  resolveFragment(rawFragment: string, preferAssigned?: boolean): AnchorTarget | null;
   headings: HeadingRecord[];
 }
 
@@ -788,6 +798,7 @@ function assignEpubAnchors(
   footnotesByLabel: Map<string, FootnoteRecord>;
 } {
   const explicitMap = new Map<string, AnchorTarget>();
+  const assignedMap = new Map<string, AnchorTarget>();
   const headings: HeadingRecord[] = [];
   const refs: RefRecord[] = [];
   const footnotesByLabel = new Map<string, FootnoteRecord>();
@@ -843,6 +854,7 @@ function assignEpubAnchors(
         assigned = `a${pad4(++anchorCounter)}`;
       }
       if (assigned) {
+        assignedMap.set(assigned, { chapterIndex, id: assigned });
         registerExplicit(explicitId, { chapterIndex, id: assigned });
         registerExplicit(explicitName, { chapterIndex, id: assigned });
         el.setAttribute('id', assigned);
@@ -900,14 +912,15 @@ function assignEpubAnchors(
   const decodeOnce = (value: string): string => {
     try { return decodeURIComponent(value); } catch { return value; }
   };
-  const resolveFragment = (rawFragment: string): AnchorTarget | null => {
+  const resolveFragment = (rawFragment: string, preferAssigned = false): AnchorTarget | null => {
     const variants: string[] = [];
     for (const candidate of [rawFragment, decodeOnce(rawFragment)]) {
       const normalized = candidate.normalize('NFC');
       if (!variants.includes(normalized)) variants.push(normalized);
     }
     for (const v of variants) {
-      const target = explicitMap.get(v);
+      // 自动编号只供生成的目录使用，正文里的同名链接仍按手写锚点和标题文字解析。
+      const target = preferAssigned ? assignedMap.get(v) : explicitMap.get(v);
       if (target) return target;
     }
     for (const v of variants) {
@@ -979,10 +992,13 @@ function rewriteEpubLinks(
       const raw = anchor.getAttribute('href') ?? '';
       let internalForm = false;
       let target: AnchorTarget | null = null;
+      const tocLink = anchor.classList.contains('md-toc-link');
       if (raw.startsWith('#')) {
         internalForm = true;
         const fragment = raw.slice(1);
-        target = fragment === '' ? { chapterIndex, id: `start-${pad3(chapterIndex + 1)}` } : index.resolveFragment(fragment);
+        target = fragment === ''
+          ? { chapterIndex, id: `start-${pad3(chapterIndex + 1)}` }
+          : index.resolveFragment(fragment, tocLink);
       } else {
         const hashIndex = raw.indexOf('#');
         if (hashIndex >= 0 && filePath) {
@@ -996,7 +1012,7 @@ function rewriteEpubLinks(
               internalForm = true;
               target = fragment === ''
                 ? { chapterIndex, id: `start-${pad3(chapterIndex + 1)}` }
-                : index.resolveFragment(fragment);
+                : index.resolveFragment(fragment, tocLink);
             }
           }
         }
@@ -1069,6 +1085,25 @@ function rewriteFootnotes(
       back.appendChild(link);
     });
     el.appendChild(back);
+  }
+}
+
+// 用已分配的 h0001 等真实锚点展开正文目录；后续重写链接时自动换成同章或跨章地址。
+function expandEpubToc(chapters: HTMLElement[], headings: HeadingRecord[], doc: Document): void {
+  const placeholders = chapters.flatMap((chapter) => [...chapter.querySelectorAll('[data-epub-toc], [data-type="toc"]')]);
+  if (!placeholders.length) return;
+  const items: TocHeadingItem[] = headings
+    .map((heading) => ({ level: heading.level, text: heading.label, id: heading.id }))
+    .filter((heading) => heading.text.trim());
+  const html = items.length ? buildTocHtml(items, { linked: true }) : '';
+  for (const node of placeholders) {
+    if (!html) {
+      node.remove();
+      continue;
+    }
+    const template = doc.createElement('template');
+    template.innerHTML = html;
+    node.replaceWith(template.content);
   }
 }
 
@@ -1203,6 +1238,7 @@ export function prepareEpubDocument(input: EpubContentInput): PreparedEpubDocume
   const wrappers = new WeakSet<Element>();
   const rendered = renderEpubFormulas(chapters, wrappers);
   const anchors = assignEpubAnchors(wrappers, chapters, headingLabels);
+  expandEpubToc(chapters, anchors.index.headings, doc);
   rewriteEpubLinks(chapters, input.filePath, anchors.index);
   rewriteFootnotes(doc, anchors.refs, anchors.footnotesByLabel);
   // 防止脚注引用嵌套在普通链接中形成非法嵌套 a
@@ -1653,6 +1689,14 @@ function convertDomElement(el: Element, tag: string, prepared: PreparedEpubDocum
   }
   const dir = el.getAttribute('dir');
   if (dir === 'ltr' || dir === 'rtl' || dir === 'auto') attrs.push(['dir', dir]);
+  if (tag === 'nav') {
+    const ariaLabel = el.getAttribute('aria-label');
+    if (ariaLabel) attrs.push(['aria-label', ariaLabel]);
+  }
+  if (tag === 'li') {
+    const depth = el.getAttribute('data-depth');
+    if (depth !== null && /^[0-9]$/.test(depth)) attrs.push(['data-depth', depth]);
+  }
   if (name === 'td' || name === 'th') {
     for (const attrName of ['colspan', 'rowspan']) {
       const value = el.getAttribute(attrName);

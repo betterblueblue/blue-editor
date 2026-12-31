@@ -1,6 +1,9 @@
 // 斜杠块命令菜单（/）：支持中文、英文、拼音快速检索与全键盘导航
 
 import type { Editor } from '@tiptap/core';
+import { closeHistory } from '@tiptap/pm/history';
+import { Fragment } from '@tiptap/pm/model';
+import { TextSelection } from '@tiptap/pm/state';
 import { inTableCell, insertMermaid } from './mermaidInsert';
 import { inInlineCode } from './markdownPaste';
 import { iconSvg, type IconName } from '../utils/icons';
@@ -13,6 +16,45 @@ interface SlashItem {
   kbd: string;
   keywords: string;
   run: (editor: Editor) => void;
+}
+
+/** 在顶层插入目录块，并在其下方准备一个可继续输入的空段落；不在引用、列表、表格内部嵌套目录 */
+export function insertTocBlock(editor: Editor): boolean {
+  if (editor.isDestroyed || !editor.isEditable) return false;
+  const { state } = editor;
+  const tocType = state.schema.nodes.toc;
+  const paragraphType = state.schema.nodes.paragraph;
+  if (!tocType || !paragraphType) return false;
+  const { selection } = state;
+  const $from = state.doc.resolve(selection.from);
+  let topPos = 0;
+  let topNode = state.doc;
+  let hasTop = false;
+  if ($from.depth >= 1) {
+    topPos = $from.before(1);
+    topNode = $from.node(1);
+    hasTop = true;
+  }
+  const tocNode = tocType.create({ raw: '[TOC]' });
+  const emptyParagraph = paragraphType.create();
+  const content = Fragment.fromArray([tocNode, emptyParagraph]);
+  const tr = closeHistory(state.tr).setTime(Number.NEGATIVE_INFINITY);
+  let insertAt: number;
+  if (hasTop && topNode.type.name === 'paragraph' && topNode.content.size === 0) {
+    const index = $from.index(0);
+    const container = state.doc;
+    if (!container.canReplace(index, index + 1, content)) return false;
+    tr.replaceWith(topPos, topPos + topNode.nodeSize, content);
+    insertAt = topPos;
+  } else {
+    const pos = hasTop ? topPos + topNode.nodeSize : 0;
+    tr.insert(pos, content);
+    insertAt = pos;
+  }
+  tr.setSelection(TextSelection.create(tr.doc, Math.min(insertAt + tocNode.nodeSize + 1, tr.doc.content.size)));
+  editor.view.dispatch(tr.scrollIntoView());
+  editor.commands.focus();
+  return true;
 }
 
 const SLASH_ITEMS: SlashItem[] = [
@@ -145,6 +187,15 @@ const SLASH_ITEMS: SlashItem[] = [
           attrs: { latex: 'E = mc^2' },
         })
         .run(),
+  },
+  {
+    id: 'toc',
+    icon: 'task',
+    title: '目录',
+    desc: '自动汇总正文标题并随编辑刷新',
+    kbd: '[TOC]',
+    keywords: 'toc 目录 大纲 mulu',
+    run: insertTocBlock,
   },
   {
     id: 'hr',

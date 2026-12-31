@@ -140,7 +140,7 @@
 <tr id="key-enter" data-search data-group="focus"><th scope="row">跳转 <small>大纲目录</small></th><td data-platform="windows"><kbd>Enter</kbd></td><td data-platform="mac"><kbd>Enter</kbd></td></tr>
 <tr id="key-up" data-search data-group="focus"><th scope="row">上一项 <small>大纲目录</small></th><td data-platform="windows"><kbd>↑</kbd></td><td data-platform="mac"><kbd>↑</kbd></td></tr>
 <tr id="key-down" data-search data-group="focus"><th scope="row">下一项 <small>大纲目录</small></th><td data-platform="windows"><kbd>↓</kbd></td><td data-platform="mac"><kbd>↓</kbd></td></tr></tbody></table></div></details>
-<details class="volume" open><summary>完整手册 · v1.15.2</summary><section id="manual" tabindex="-1"><p data-search="" id="part-1">Blue Editor 是一款装在本机的所见即所得 Markdown 写作工具：写完能复制到公众号、知乎，也能导出长图、Word、EPUB 电子书、HTML 和 PDF。多平台复制和 Word、PDF、HTML 导出使用独立排版，发布前请看预览。EPUB 电子书可以离线阅读，排版会跟随阅读器的字体、字号和配色设置。</p>
+<details class="volume" open><summary>完整手册 · v1.16.0</summary><section id="manual" tabindex="-1"><p data-search="" id="part-1">Blue Editor 是一款装在本机的所见即所得 Markdown 写作工具：写完能复制到公众号、知乎，也能导出长图、Word、EPUB 电子书、HTML 和 PDF。多平台复制和 Word、PDF、HTML 导出使用独立排版，发布前请看预览。EPUB 电子书可以离线阅读，排版会跟随阅读器的字体、字号和配色设置。</p>
 <p data-search="" id="part-2">怎么读这份手册？</p>
 <ul>
 <li data-search="" id="part-3">第一次用，从<a href="#1-第一次打开写完并保存一篇文章">第 1 章</a>开始，几分钟就能写完第一篇。</li>
@@ -171,7 +171,7 @@
 <h2 id="3-标题图片表格怎么排" data-search tabindex="-1">3. 标题、图片、表格怎么排</h2>
 <p data-search="" id="part-21">常用排版大多不用背 Markdown 语法：斜杠菜单、选中浮条、表格悬浮条和几个快捷键就能搞定。</p>
 <ul>
-<li data-search="" id="part-22">斜杠菜单：在空行输入 <code>/</code>，弹出 14 种内容块：<code>/h1</code>～<code>/h6</code> 六级标题、代码块、<code>/mermaid</code> 流程图、表格、提示框、任务清单、引用、公式块和分割线，支持中文、英文或拼音筛选，方向键选择，回车确认，Esc 关闭。</li>
+<li data-search="" id="part-22">斜杠菜单：在空行输入 <code>/</code>，弹出 15 种内容块：<code>/h1</code>～<code>/h6</code> 六级标题、代码块、<code>/mermaid</code> 流程图、表格、提示框、任务清单、引用、公式块、分割线和目录，支持中文、英文或拼音筛选，方向键选择，回车确认，Esc 关闭。文档目录也可以在空行手打 <code>[TOC]</code> 或 <code>[toc]</code> 后按空格或回车，或者用斜杠菜单 <code>/toc</code>、<code>/目录</code> 插入，从外部粘贴的目录标记也能识别，<code>[toc]: 链接</code> 这类引用式链接写法保持原样。编辑区里的目录会跟着标题实时刷新，点条目就能跳到对应标题，刷新目录不会进撤销栈，也不会把干净的文档标成未保存；导出单文件 HTML、打印/PDF、Word、EPUB、长图和图文卡片，或复制到公众号、知乎、掘金时，都会把 <code>[TOC]</code> 展开成目录。</li>
 <li data-search="" id="part-23">选中文字：选中一段话会浮出小工具条，可加粗、斜体、删除线、行内代码、引用块、插入或编辑链接，也能生成金句卡。常用快捷键：<code>Ctrl+B</code> 加粗、<code>Ctrl+I</code> 斜体、<code>Ctrl+Shift+B</code> 切换引用块（macOS 把 <code>Ctrl</code> 换成 <code>⌘</code>，下同）；光标在富文本正文之外时，<code>Ctrl/⌘+B</code> 只切换左栏显隐。</li>
 <li data-search="" id="part-24">列表与删除线：<code>Ctrl+Shift+7</code> 切换有序列表，<code>Ctrl+Shift+8</code> 切换无序列表，<code>Ctrl+Shift+9</code> 切换任务清单；<code>Ctrl+Shift+S</code> 在正文里是切换删除线，光标不在正文里或切到源码模式后，同一个快捷键是「另存为」。macOS 用 <code>⌘+Shift+7</code> / <code>⌘+Shift+8</code> / <code>⌘+Shift+9</code> / <code>⌘+Shift+S</code>。</li>
 <li data-search="" id="part-25">标题：按 <code>Ctrl+Alt+1～6</code>（macOS 为 <code>⌘+Option+1～6</code>）把当前段落设为对应级别，按 <code>Ctrl+Alt+0</code>（macOS 为 <code>⌘+Option+0</code>）转为普通正文段落。光标在标题最开头按 <code>Backspace</code>，会按 H6→H5→…→H1→正文逐级退回，而不是并进上一段；每退一级单独记一步撤销。光标在中间时，退格照常删字。</li>

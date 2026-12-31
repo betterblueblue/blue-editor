@@ -30,11 +30,12 @@ import {
   clampSidebarPreference, normalizeOutlineDock, normalizeSidebarPane, resolveOutlineDock, sidebarDragPreference,
   type OutlineDock, type SidebarPane, type SidebarOptions,
 } from './ui/sidebarState';
-import { editorJsonToMarkdown, markdownToCleanHtml, matchSourceBlocks, renderSplitPreview, serializeWithLines, type PreviewAnchor } from './services/markdown';
+import { editorJsonToMarkdown, extractMarkdownHeadings, findSourceExplicitAnchorOffset, markdownToCleanHtml, matchSourceBlocks, renderSplitPreview, serializeWithLines, type PreviewAnchor } from './services/markdown';
+import { allocateHeadingIds, collectDomHeadingItems, collectNonHeadingDomIds, findDomAnchor, matchHeadingIndexByAnchor } from './services/toc';
 import { attachSplitResizer, createSplitScroll } from './ui/splitScroll';
 import { prepareSplitDiagrams, type SplitDiagrams } from './ui/splitDiagrams';
 import { checkDiagramDate, scheduleDiagramThemeRead } from './services/mermaidTheme';
-import { createImmersivePeek, extractPeekTargets, type PeekTarget } from './ui/immersivePeek';
+import { createImmersivePeek, type PeekTarget } from './ui/immersivePeek';
 import { markSourceChanged, sourceMirror } from './ui/sourceMirror';
 import { applyCnTypographyToEditor, countDocumentWords } from './services/typography';
 import { iconSvg } from './utils/icons';
@@ -578,6 +579,7 @@ const blueEd = createBlueEditor({
   onSelectionChange: () => {},
   onOpenCard: (text) => openPublishDialog('card', text),
   onOpenLink: (href) => void handleOpenLink(href),
+  onJumpHeading: (pos, htmlHeadingIndex) => jumpToHeadingPos(pos, 'pm', htmlHeadingIndex),
   onToast: message => showToast(errorText(message)),
 });
 
@@ -927,7 +929,11 @@ function jumpPeek(target: PeekTarget) {
     return;
   }
   if (!src) {
-    if (target.headingPos != null) jumpToHeadingPos(target.headingPos, 'pm');
+    if (target.headingPos != null) {
+      const heading = blueEd.editor.state.doc.nodeAt(target.headingPos)?.type.name === 'rawHtmlBlock'
+        ? blueEd.getHeadings()[target.index] : undefined;
+      jumpToHeadingPos(target.headingPos, 'pm', heading?.htmlHeadingIndex);
+    }
     return;
   }
   jumpToHeadingPos(lineStarts(src.value)[target.sourceLine] ?? src.value.length, 'md');
@@ -3813,39 +3819,19 @@ function decodeLinkAnchor(anchor: string): string {
   try { return decodeURIComponent(anchor); } catch { return anchor; }
 }
 
-function anchorHeadingKey(text: string): string {
-  return text.trim().toLowerCase().replace(/[^\p{L}\p{N}]+/gu, '-').replace(/^-+|-+$/g, '');
-}
-
-function anchorHeadingCompact(text: string): string {
-  return text.trim().toLowerCase().replace(/[^\p{L}\p{N}]+/gu, '');
-}
-
-function matchAnchorHeading<T>(items: readonly T[], textOf: (item: T) => string, decoded: string): T | undefined {
-  const lower = decoded.toLowerCase();
-  const key = anchorHeadingKey(decoded);
-  const compact = anchorHeadingCompact(decoded);
-  return items.find(h => textOf(h) === decoded)
-    ?? items.find(h => textOf(h).toLowerCase() === lower)
-    ?? items.find(h => !!key && anchorHeadingKey(textOf(h)) === key)
-    ?? items.find(h => !!compact && anchorHeadingCompact(textOf(h)) === compact);
-}
-
-function findPreviewAnchor(root: ParentNode, decoded: string): HTMLElement | null {
-  try {
-    if (typeof CSS !== 'undefined' && typeof CSS.escape === 'function') {
-      const byId = root.querySelector<HTMLElement>(`#${CSS.escape(decoded)}`);
-      if (byId) return byId;
-    }
-  } catch {
-    // 非法选择器按标题文字继续查找
-  }
-  const headings = [...root.querySelectorAll<HTMLElement>('h1,h2,h3,h4,h5,h6')];
-  return matchAnchorHeading(headings, h => (h.textContent || '').replace(/\s+/g, ' ').trim(), decoded) ?? null;
+function findPreviewAnchor(root: ParentNode, decoded: string): Element | null {
+  const explicit = findDomAnchor(root, decoded);
+  if (explicit) return explicit;
+  const items = collectDomHeadingItems(root).map(({ element, text, existingId }) => ({
+    text, id: existingId, el: element,
+  }));
+  const index = matchHeadingIndexByAnchor(items, decoded);
+  return index >= 0 ? items[index].el : null;
 }
 
 // 源码模式会挂起富文本编辑器，标题定位改走源码行号与右侧分屏预览。
-function scrollToSourceAnchor(decoded: string): boolean {
+function scrollToSourceAnchor(rawAnchor: string): boolean {
+  const decoded = decodeLinkAnchor(rawAnchor).trim();
   const preview = $('split-preview');
   let previewHit = false;
   if (preview && !preview.classList.contains('hidden')) {
@@ -3857,36 +3843,42 @@ function scrollToSourceAnchor(decoded: string): boolean {
   }
   if (isLargeFile()) return previewHit;
   const md = getCurrentMarkdown();
+  const explicit = findSourceExplicitAnchorOffset(md, rawAnchor);
+  if (explicit >= 0) {
+    jumpToHeadingPos(explicit, 'md');
+    return true;
+  }
   const starts = lineStarts(md);
-  const headings = extractPeekTargets(md).filter(t => t.kind === 'heading')
-    .map(t => ({ level: t.level, text: t.label, pos: starts[t.sourceLine] ?? 0 }));
-  const hit = matchAnchorHeading(headings, h => h.text, decoded);
-  if (!hit) return previewHit;
-  selectSourceRange(hit.pos, hit.pos, primarySource);
+  const headings = extractMarkdownHeadings(md).map(h => ({
+    level: h.level,
+    text: h.text,
+    id: h.id,
+    pos: starts[(h.line ?? 1) - 1] ?? 0,
+  }));
+  const index = matchHeadingIndexByAnchor(headings, decoded);
+  if (index < 0) return previewHit;
+  jumpToHeadingPos(headings[index].pos, 'md');
   return true;
 }
 
 function scrollToDocumentAnchor(rawAnchor: string): boolean {
   const decoded = decodeLinkAnchor(rawAnchor).trim();
   if (!decoded) return false;
-  if (usesSource()) return scrollToSourceAnchor(decoded);
-  let anchorEl: HTMLElement | null = null;
-  try {
-    if (typeof CSS !== 'undefined' && typeof CSS.escape === 'function') {
-      anchorEl = blueEd.editor.view.dom.querySelector<HTMLElement>(`#${CSS.escape(decoded)}`);
-    }
-  } catch {
-    anchorEl = null;
-  }
+  if (usesSource()) return scrollToSourceAnchor(rawAnchor);
+  const editorEl = blueEd.editor.view.dom;
+  const anchorEl = findDomAnchor(editorEl, decoded);
   if (anchorEl) {
     anchorEl.scrollIntoView?.({ behavior: 'smooth', block: 'start' });
     return true;
   }
   const headings = blueEd.getHeadings();
   if (!headings.length) return false;
-  const hit = matchAnchorHeading(headings, h => h.text, decoded);
-  if (!hit) return false;
-  blueEd.scrollToPos(hit.pos);
+  const reservedIds = collectNonHeadingDomIds(editorEl);
+  const ids = allocateHeadingIds(headings, reservedIds);
+  const items = headings.map((heading, index) => ({ ...heading, id: ids[index] }));
+  const index = matchHeadingIndexByAnchor(items, decoded);
+  if (index < 0) return false;
+  jumpToHeadingPos(items[index].pos, 'pm', items[index].htmlHeadingIndex);
   return true;
 }
 
@@ -4374,13 +4366,17 @@ function sourceHeadings() {
   if (isLargeFile()) return [];
   const md = getCurrentMarkdown();
   const starts = lineStarts(md);
-  return extractPeekTargets(md).filter(t => t.kind === 'heading').map(t => ({ level: t.level, text: t.label, pos: starts[t.sourceLine] }));
+  return extractMarkdownHeadings(md).map(h => ({
+    level: h.level,
+    text: h.text,
+    pos: starts[(h.line ?? 1) - 1] ?? 0,
+  }));
 }
 
 // 大纲侧栏 / ⌘J 大纲面板 / 命令面板「跳转到：标题」共用的标题跳转：定位后短暂高亮目标（路线图「大纲跳转高亮」）。
 // mode 标明 pos 的坐标系：'md' 是源文偏移（源码大纲/⌘J 换算后），'pm' 是编辑器文档位置（所见即所得大纲），
 // 二者不可混用——所见即所得 + 分屏时 currentSource() 会返回右栏源码，按它猜会拿错坐标系
-function jumpToHeadingPos(pos: number, mode: 'md' | 'pm'): void {
+function jumpToHeadingPos(pos: number, mode: 'md' | 'pm', htmlHeadingIndex?: number): void {
   clearJumpHighlights();
   const src = mode === 'md' ? currentSource() : null;
   if (src) {
@@ -4404,11 +4400,15 @@ function jumpToHeadingPos(pos: number, mode: 'md' | 'pm'): void {
     flashJumpTargets(targets);
     return;
   }
+  if (htmlHeadingIndex !== undefined) {
+    blueEd.scrollToPos(pos, htmlHeadingIndex);
+    return;
+  }
   blueEd.scrollToPos(pos);
   blueEd.flashHeading(pos);
 }
 
-type OutlineHeading = { level: number; text: string; pos: number };
+type OutlineHeading = { level: number; text: string; pos: number; htmlHeadingIndex?: number };
 type OutlineSnapshot = {
   tabId: string;
   revision: number;
@@ -4522,7 +4522,7 @@ function renderOutline(captureScroll = true): void {
         else if (snap) target = relocateOutlineHeading(snap, index, h);
         else { refreshWordsAndOutline(); target = null; }
         if (!target) return;
-        jumpToHeadingPos(target.pos, usesSource() ? 'md' : 'pm');
+        jumpToHeadingPos(target.pos, usesSource() ? 'md' : 'pm', target.htmlHeadingIndex);
       });
       ul.appendChild(li);
     });

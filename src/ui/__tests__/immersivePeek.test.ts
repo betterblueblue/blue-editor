@@ -35,6 +35,20 @@ describe('大纲目录', () => {
     ]);
     expect(extractPeekTargets(sample).map(t => t.label)).toEqual(['开头', '中间', '最后']);
   });
+  it('YAML 文件头不当作二级标题，段落预览也跳过元数据', () => {
+    const md = '---\ntitle: 示例\ntags: [a]\n---\n\n# 正文\n\n内容';
+    expect(extractPeekTargets(md)).toEqual([
+      { kind: 'heading', index: 0, level: 1, sourceLine: 5, label: '正文' },
+    ]);
+    const paragraphs = extractPeekTargets('---\ntitle: 示例\nfoo: bar\n---\n\n第一段。后面\n\n第二段。');
+    expect(paragraphs.map(t => [t.kind, t.label, t.sourceLine])).toEqual([
+      ['paragraph', '第一段。', 5], ['paragraph', '第二段。', 7],
+    ]);
+  });
+  it('引用、列表等嵌套容器里的标题不混入大纲', () => {
+    const md = '# 顶层\n\n> ## 引用内标题\n\n- ### 列表内标题\n\n正文';
+    expect(extractPeekTargets(md).map(t => [t.label, t.level, t.sourceLine])).toEqual([['顶层', 1, 0]]);
+  });
   it('只取真实段落首句，去除行内标记，合并软换行，按字符截短', () => {
     const md = `\n**下午**去[书店](a)。然后回家。\n\n---\n\n写下\n\`记录\`！第二句\n\n${'春'.repeat(31)}🌱萌芽`;
     expect(extractPeekTargets(md).map(t => [t.kind, t.label, t.sourceLine])).toEqual([
@@ -43,6 +57,25 @@ describe('大纲目录', () => {
   });
   it('空白、单段、围栏代码和独立图片不凑导航', () => {
     for (const text of ['', '  ', '仅一段\n软换行', '~~~\n# 代码\n~~~\n\n正文\n\n![图](a)']) expect(extractPeekTargets(text)).toEqual([]);
+  });
+  it.each([
+    ['[TOC]\n第一段\n\n第二段', '第一段', 1],
+    ['第一段\n[TOC]\n\n第二段', '第一段 [TOC]', 0],
+  ] as const)('⌘J 按正文分块保留目录旁的段落 %s', (md, first, line) => {
+    expect(extractPeekTargets(md).map(t => [t.label, t.sourceLine])).toEqual([[first, line], ['第二段', 3]]);
+    const { container, peek } = setup(md);
+    expect(peek.handleKeyDown(key('j', { metaKey: true }))).toBe(true);
+    expect([...container.querySelectorAll('button')].map(btn => btn.textContent)).toEqual([first, '第二段']);
+  });
+  it('无标题文档的段落预览跳过顶层 [TOC] 标记', () => {
+    expect(extractPeekTargets('[TOC]\n\n第一段\n\n第二段')).toEqual([
+      { kind: 'paragraph', index: 0, level: 0, sourceLine: 2, label: '第一段' },
+      { kind: 'paragraph', index: 1, level: 0, sourceLine: 4, label: '第二段' },
+    ]);
+    const { container, peek } = setup('[TOC]\n\n第一段\n\n第二段');
+    peek.openQuickMenu();
+    expect(container.querySelector('.peek-title')?.textContent).toBe('段落跳转');
+    expect([...container.querySelectorAll('button')].map(btn => btn.textContent)).toEqual(['第一段', '第二段']);
   });
   it('从当前章节开始，按层级缩进，上下选择后回车只跳一次', () => {
     const { container, trigger, peek, onJump } = setup();

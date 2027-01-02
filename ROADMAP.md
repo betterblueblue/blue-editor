@@ -4,7 +4,7 @@
 
 ## 当前节奏
 
-`v1.16.0` 已发布。新增文档内 `[TOC]` 自动目录，编辑区实时显示并支持点击跳转，单文件 HTML、打印/PDF、Word、EPUB、复制到公众号/知乎/掘金、长图和多页图文卡片都会自动展开；侧边栏大纲、`Ctrl/⌘+J` 沉浸目录、源码大纲与正文目录的标题识别和跳转也统一打磨，多页 3:4 图文卡片补齐五、六级标题排版。后续安排会参考 [GitHub Issues](https://github.com/betterblueblue/blue-editor/issues) 里的反馈。
+`v1.16.1` 已发布。修正 macOS 应用图标比例，从矢量源图重新无损导出 `src-tauri/icons/icon.icns`：1024×1024 画布内主体从 944×944 收至 824×824，四周留 100px 透明边距，圆角校准至约 185px，在 Dock 和 Finder 里与系统应用保持一致（修复 #32）。后续安排会参考 [GitHub Issues](https://github.com/betterblueblue/blue-editor/issues) 里的反馈。
 
 ## 最近已完成（v1.15.0）
 

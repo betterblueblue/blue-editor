@@ -1,6 +1,6 @@
 # Blue Editor 简易使用手册与常见问题
 
-适用于 Blue Editor v1.16.0
+适用于 Blue Editor v1.16.1
 
 Blue Editor 是一款装在本机的所见即所得 Markdown 写作工具：写完能复制到公众号、知乎，也能导出长图、Word、EPUB 电子书、HTML 和 PDF。多平台复制和 Word、PDF、HTML 导出使用独立排版，发布前请看预览。EPUB 电子书可以离线阅读，排版会跟随阅读器的字体、字号和配色设置。
 

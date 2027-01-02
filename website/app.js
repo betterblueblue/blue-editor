@@ -24,6 +24,7 @@ function notify(text) {
 blueSkin.render($('#palette'));
 
 const commands = {
+  winget: 'winget install betterblueblue.BlueEditor',
   scoop: 'scoop bucket add betterblueblue https://github.com/betterblueblue/scoop-bucket\nscoop install betterblueblue/blue-editor',
   brew: 'brew tap betterblueblue/tap\nbrew install --cask blue-editor',
 };

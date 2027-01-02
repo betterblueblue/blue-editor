@@ -506,9 +506,14 @@ async function homepage(width) {
     await snap('03-home-features-desktop',dir);
   }
   await evaluate(`Object.defineProperty(navigator,'clipboard',{value:{writeText:async text=>{window.copied=text}}})`);
-  for (const [name,command] of [['scoop','scoop install betterblueblue/blue-editor'],['brew','brew install --cask blue-editor']]) {
+  for (const [name,command] of [['winget','winget install betterblueblue.BlueEditor'],['scoop','scoop install betterblueblue/blue-editor'],['brew','brew install --cask blue-editor']]) {
     await click(`.install-shortcuts [data-copy=${name}]`);
     await check(`window.copied.endsWith('${command}') && notice.textContent==='已复制安装命令'`);
+  }
+  for (const name of ['winget','scoop']) {
+    await evaluate('window.copied=""');
+    await click(`#download [data-copy=${name}]`);
+    await check(`window.copied.endsWith(${JSON.stringify(name==='winget'?'winget install betterblueblue.BlueEditor':'scoop install betterblueblue/blue-editor')}) && notice.textContent==='已复制安装命令'`);
   }
   await click('nav [href="#download"]');
   await ready('?offline#download');
